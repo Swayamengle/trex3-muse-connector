@@ -854,46 +854,97 @@ class _SurfaceCache:
 _SURFACE_CACHE = _SurfaceCache()
 
 
-def _switch_to_main_chat(doc: Any) -> tuple[Any, Any | None, str | None, float]:
-    """Ensure Muse is on Main chat (composer label == 'Message').
+def _switch_to_main_chat(
+    doc: Any,
+    win: Any | None = None,
+    desktop: Any | None = None,
+) -> tuple[Any, Any | None, str | None, float]:
+    """Ensure Muse is on Main chat (composer label == 'Message') with up to 3 fresh retries.
 
     Returns (composer, chat_group, previous_side_chat_name, switch_ms).
     """
     t0 = time.monotonic()
-    composer = _SURFACE_CACHE.composer if _SURFACE_CACHE._is_alive(_SURFACE_CACHE.composer) else _find_composer(doc)
-    label = _get_composer_label(composer)
-    log("INFO", f"Current composer label: {label!r}")
+    cur_win = win
+    cur_doc = doc
+    previous_chat: str | None = None
 
-    if label == MAIN_CHAT_COMPOSER_LABEL:
-        chat_group = _SURFACE_CACHE.chat_group if _SURFACE_CACHE._is_alive(_SURFACE_CACHE.chat_group) else _find_chat_messages_group(doc)
-        _SURFACE_CACHE.composer = composer
-        _SURFACE_CACHE.chat_group = chat_group
-        return composer, chat_group, None, (time.monotonic() - t0) * 1000
-
-    previous_chat = _extract_side_chat_name(label)
-    log("INFO", f"Not in main chat (previous={previous_chat!r}); clicking '{MAIN_CHAT_BUTTON_NAME}'")
-
-    btn = _SURFACE_CACHE.get_main_chat_button(doc)
-    if btn is None:
-        raise MainChatSwitchError("Could not switch to main chat")
-
-    _run_with_timeout("click-main-chat", lambda: _click_button_fast(btn), STEP_TIMEOUT_SWITCH)
-
-    deadline = time.monotonic() + SWITCH_TIMEOUT_SECONDS
-    while time.monotonic() < deadline:
+    for attempt in range(1, 4):
+        t_att = time.monotonic()
         try:
-            comp = _find_composer(doc)
-            new_label = _get_composer_label(comp)
-            if new_label == MAIN_CHAT_COMPOSER_LABEL:
-                chat_group = _find_chat_messages_group(doc)
-                _SURFACE_CACHE.composer = comp
-                _SURFACE_CACHE.chat_group = chat_group
-                elapsed_ms = (time.monotonic() - t0) * 1000
-                log("INFO", f"Switched to main chat verified in {elapsed_ms:.0f}ms")
-                return comp, chat_group, previous_chat, elapsed_ms
-        except Exception:
-            pass
-        time.sleep(SWITCH_POLL_SECONDS)
+            if desktop is not None:
+                _SURFACE_CACHE.clear()
+                cur_win, cur_doc, composer, chat_group, _kind = _SURFACE_CACHE.resolve(
+                    desktop, force_refresh=True
+                )
+            else:
+                composer = _find_composer(cur_doc)
+                chat_group = _find_chat_messages_group(cur_doc)
+        except Exception as exc:
+            log("WARN", f"Switch attempt {attempt}/3 resolve failed: {exc}")
+            time.sleep(0.2)
+            continue
+
+        if cur_win is not None:
+            _run_with_timeout(
+                "foreground",
+                lambda: _bring_window_to_foreground(cur_win),
+                STEP_TIMEOUT_FOCUS,
+            )
+
+        label = _get_composer_label(composer)
+        log("INFO", f"Switch attempt {attempt}/3: current composer label={label!r}")
+
+        if label == MAIN_CHAT_COMPOSER_LABEL:
+            _SURFACE_CACHE.composer = composer
+            _SURFACE_CACHE.chat_group = chat_group
+            elapsed_ms = (time.monotonic() - t0) * 1000
+            if attempt > 1 or previous_chat is not None:
+                log("INFO", f"Switched to main chat verified in {elapsed_ms:.0f}ms (attempt={attempt})")
+            return composer, chat_group, previous_chat, elapsed_ms
+
+        if previous_chat is None:
+            previous_chat = _extract_side_chat_name(label)
+
+        # Always re-resolve sidebar 'Main chat' button fresh on each attempt.
+        _SURFACE_CACHE.main_chat_btn = None
+        btn = _find_sidebar_button(cur_doc, MAIN_CHAT_BUTTON_NAME)
+        if btn is None:
+            att_ms = (time.monotonic() - t_att) * 1000
+            log("WARN", f"Switch attempt {attempt}/3 ({att_ms:.0f}ms): '{MAIN_CHAT_BUTTON_NAME}' button not found")
+            if attempt < 3:
+                time.sleep(0.2)
+            continue
+
+        log("INFO", f"Switch attempt {attempt}/3: clicking '{MAIN_CHAT_BUTTON_NAME}' (previous={previous_chat!r})")
+        try:
+            _run_with_timeout("click-main-chat", lambda: _click_button_fast(btn), STEP_TIMEOUT_SWITCH)
+        except Exception as exc:
+            log("WARN", f"Switch attempt {attempt}/3 click failed: {exc}")
+            if attempt < 3:
+                time.sleep(0.2)
+            continue
+
+        deadline = time.monotonic() + SWITCH_TIMEOUT_SECONDS
+        last_seen_label = label
+        while time.monotonic() < deadline:
+            try:
+                comp = _find_composer(cur_doc)
+                new_label = _get_composer_label(comp)
+                last_seen_label = new_label
+                if new_label == MAIN_CHAT_COMPOSER_LABEL:
+                    new_chat_group = _find_chat_messages_group(cur_doc)
+                    _SURFACE_CACHE.composer = comp
+                    _SURFACE_CACHE.chat_group = new_chat_group
+                    elapsed_ms = (time.monotonic() - t0) * 1000
+                    att_ms = (time.monotonic() - t_att) * 1000
+                    log("INFO", f"Switched to main chat verified in {elapsed_ms:.0f}ms (attempt={attempt}, att={att_ms:.0f}ms)")
+                    return comp, new_chat_group, previous_chat, elapsed_ms
+            except Exception:
+                pass
+            time.sleep(SWITCH_POLL_SECONDS)
+
+        att_ms = (time.monotonic() - t_att) * 1000
+        log("WARN", f"Switch attempt {attempt}/3 timed out ({att_ms:.0f}ms), last label={last_seen_label!r}")
 
     raise MainChatSwitchError("Could not switch to main chat")
 
@@ -1490,7 +1541,7 @@ def ask_muse_with_context(
     _run_with_timeout("foreground", lambda: _bring_window_to_foreground(win), STEP_TIMEOUT_FOCUS)
 
     old_composer = composer
-    composer, chat_group, previous_chat, switch_ms = _switch_to_main_chat(doc)
+    composer, chat_group, previous_chat, switch_ms = _switch_to_main_chat(doc, win=win, desktop=desktop)
     _wait_for_composer_clear(composer)
 
     # 1. Wait until main chat messages are loaded and stable (never baseline 0).
@@ -1565,7 +1616,7 @@ def paste_test_muse() -> int:
     win, doc, old_composer, _chat_group, kind = _SURFACE_CACHE.resolve(desktop, force_refresh=True)
     _run_with_timeout("foreground", lambda: _bring_window_to_foreground(win), STEP_TIMEOUT_FOCUS)
 
-    composer, chat_group, previous_chat, switch_ms = _switch_to_main_chat(doc)
+    composer, chat_group, previous_chat, switch_ms = _switch_to_main_chat(doc, win=win, desktop=desktop)
     _wait_for_composer_clear(composer)
     chat_group, before_messages, _last_hash, _asst_count, baseline_ms = (
         _wait_for_messages_loaded(doc, chat_group, timeout_seconds=BASELINE_LOAD_TIMEOUT_SECONDS)
@@ -1629,7 +1680,7 @@ def switch_test_muse() -> int:
     win, doc, _composer, _chat_group, kind = _SURFACE_CACHE.resolve(desktop, force_refresh=True)
     _run_with_timeout("foreground", lambda: _bring_window_to_foreground(win), STEP_TIMEOUT_FOCUS)
 
-    composer, _chat_group, previous_chat, switch_ms = _switch_to_main_chat(doc)
+    composer, _chat_group, previous_chat, switch_ms = _switch_to_main_chat(doc, win=win, desktop=desktop)
     verified_label = _get_composer_label(composer)
     switch_back_ms = _switch_back_to_chat(doc, previous_chat) if previous_chat else 0.0
     total_ms = (time.monotonic() - t0) * 1000

@@ -5,7 +5,7 @@ import {
   resetPageBrightTime,
   setPageBrightTime,
 } from '@zos/display'
-import { SCROLL_MODE_FREE, setScrollMode } from '@zos/page'
+import { setScrollLock } from '@zos/page'
 import {
   VIBRATOR_SCENE_NOTIFICATION,
   VIBRATOR_SCENE_SHORT_LIGHT,
@@ -86,7 +86,11 @@ Page(
     },
 
     build() {
-      setScrollMode({ mode: SCROLL_MODE_FREE })
+      try {
+        setScrollLock({ lock: true })
+      } catch {
+        // Ignore on unsupported runtime.
+      }
       this.render()
     },
 
@@ -209,50 +213,28 @@ Page(
       if (this.state.destroyed) return
       this.clearWidgets()
 
-      const cardX = 56
-      const cardW = 368
-      const innerX = cardX + 14
-      const innerW = cardW - 28
+      const chatX = 56
+      const chatY = 122
+      const chatW = 368
+      const chatH = 210
+      const innerX = 14
+      const innerW = chatW - 28
 
-      // Pre-measure vertical flow inside 480x480 round safe area (12px inset, R=228).
-      let cursorY = 60
-      const titleY = cursorY
-      cursorY += 30
-      const statusY = cursorY
-      cursorY += 32
-
-      const hasUser = Boolean(this.state.userText)
-      let userCardY = cursorY
-      let userTextH = 0
-      let userCardH = 0
-      if (hasUser) {
-        userCardY = cursorY
-        userTextH = this.measureTextHeight(this.state.userText, 20, innerW, 28)
-        userCardH = userTextH + 34
-        cursorY += userCardH + 10
-      }
-
-      const museCardY = cursorY
-      const showMuseText = this.state.bodyText || (this.state.busy ? 'Waiting for reply...' : DEFAULT_MUSE_TEXT)
-      const museTextH = this.measureTextHeight(showMuseText, 22, innerW, hasUser ? 64 : 96)
-      const hasTime = Boolean(this.state.lastReplyTime)
-      const museCardH = museTextH + 36 + (hasTime ? 20 : 0)
-      cursorY += museCardH + 18
-
-      const btnY = cursorY
+      const titleY = 60
+      const statusY = 90
+      const btnY = 344
       const btnH = 52
-      const pageH = Math.max(SCREEN.SIZE, btnY + btnH + 92)
 
-      // Pure black AMOLED background
+      // Pure black fixed AMOLED background
       this.addWidget(widget.FILL_RECT, {
         x: 0,
         y: 0,
         w: SCREEN.SIZE,
-        h: pageH,
+        h: SCREEN.SIZE,
         color: COLORS.BG,
       })
 
-      // Compact header (inside safe chord at y=60)
+      // Fixed compact header (inside safe chord at y=60)
       this.addWidget(widget.TEXT, {
         x: 112,
         y: titleY,
@@ -265,7 +247,7 @@ Page(
         text: 'Muse Connector',
       })
 
-      // Color-coded status line (inside safe chord at y=90)
+      // Fixed color-coded status line (inside safe chord at y=90)
       this.state.statusWidget = this.addWidget(widget.TEXT, {
         x: 96,
         y: statusY,
@@ -279,17 +261,45 @@ Page(
         text: this.state.statusText,
       })
 
-      // User message card
+      // Scrollable conversation-only container (You + Muse cards scroll inside here)
+      const hasUser = Boolean(this.state.userText)
+      let localY = 0
+      let userTextH = 0
+      let userCardH = 0
+      const userCardY = localY
       if (hasUser) {
-        this.addWidget(widget.FILL_RECT, {
-          x: cardX,
+        userTextH = this.measureTextHeight(this.state.userText, 20, innerW, 28)
+        userCardH = userTextH + 34
+        localY += userCardH + 10
+      }
+
+      const museCardY = localY
+      const showMuseText = this.state.bodyText || (this.state.busy ? 'Waiting for reply...' : DEFAULT_MUSE_TEXT)
+      const hasTime = Boolean(this.state.lastReplyTime)
+      const museMinTextH = hasUser ? 68 : (chatH - 44)
+      const museTextH = this.measureTextHeight(showMuseText, 22, innerW, museMinTextH)
+      const museCardH = museTextH + 36 + (hasTime ? 20 : 0)
+
+      const chatContainer = this.addWidget(widget.VIEW_CONTAINER, {
+        x: chatX,
+        y: chatY,
+        w: chatW,
+        h: chatH,
+        z_index: 1,
+        scroll_enable: 1,
+      })
+
+      // User message card (local coords inside chatContainer)
+      if (hasUser) {
+        chatContainer.createWidget(widget.FILL_RECT, {
+          x: 0,
           y: userCardY,
-          w: cardW,
+          w: chatW,
           h: userCardH,
           radius: 16,
           color: COLORS.USER_CARD,
         })
-        this.addWidget(widget.TEXT, {
+        chatContainer.createWidget(widget.TEXT, {
           x: innerX,
           y: userCardY + 6,
           w: innerW,
@@ -300,7 +310,7 @@ Page(
           align_v: align.CENTER_V,
           text: 'You',
         })
-        this.addWidget(widget.TEXT, {
+        chatContainer.createWidget(widget.TEXT, {
           x: innerX,
           y: userCardY + 26,
           w: innerW,
@@ -314,16 +324,16 @@ Page(
         })
       }
 
-      // Muse reply card (main space)
-      this.addWidget(widget.FILL_RECT, {
-        x: cardX,
+      // Muse reply card (local coords inside chatContainer)
+      chatContainer.createWidget(widget.FILL_RECT, {
+        x: 0,
         y: museCardY,
-        w: cardW,
+        w: chatW,
         h: museCardH,
         radius: 16,
         color: COLORS.MUSE_CARD,
       })
-      this.addWidget(widget.TEXT, {
+      chatContainer.createWidget(widget.TEXT, {
         x: innerX,
         y: museCardY + 6,
         w: innerW,
@@ -334,7 +344,7 @@ Page(
         align_v: align.CENTER_V,
         text: 'Muse',
       })
-      this.addWidget(widget.TEXT, {
+      chatContainer.createWidget(widget.TEXT, {
         x: innerX,
         y: museCardY + 28,
         w: innerW,
@@ -347,7 +357,7 @@ Page(
         text: showMuseText,
       })
       if (hasTime) {
-        this.addWidget(widget.TEXT, {
+        chatContainer.createWidget(widget.TEXT, {
           x: innerX,
           y: museCardY + museCardH - 22,
           w: innerW,
@@ -360,11 +370,20 @@ Page(
         })
       }
 
-      // Compact action row: Speak, Type, Ping (336px total, centered inside 480px circle)
+      // Optional native scrollbar bound to chatContainer
+      try {
+        this.addWidget(widget.PAGE_SCROLLBAR, {
+          target: chatContainer,
+        })
+      } catch {
+        // Ignore if PAGE_SCROLLBAR is unavailable.
+      }
+
+      // Fixed compact action row at bottom (328px total, inside safe chord at y=396)
       this.addWidget(widget.BUTTON, {
-        x: 72,
+        x: 76,
         y: btnY,
-        w: 132,
+        w: 128,
         h: btnH,
         radius: 26,
         normal_color: COLORS.TEAL,
@@ -380,7 +399,7 @@ Page(
       this.addWidget(widget.BUTTON, {
         x: 214,
         y: btnY,
-        w: 96,
+        w: 94,
         h: btnH,
         radius: 26,
         normal_color: COLORS.SURFACE,
@@ -394,9 +413,9 @@ Page(
       })
 
       this.addWidget(widget.BUTTON, {
-        x: 320,
+        x: 318,
         y: btnY,
-        w: 88,
+        w: 86,
         h: btnH,
         radius: 26,
         normal_color: COLORS.SURFACE,
