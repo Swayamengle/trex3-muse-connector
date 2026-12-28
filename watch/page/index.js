@@ -209,17 +209,17 @@ Page(
       if (this.state.destroyed) return
       this.clearWidgets()
 
-      const cardX = 48
-      const cardW = 384
+      const cardX = 56
+      const cardW = 368
       const innerX = cardX + 14
       const innerW = cardW - 28
 
-      // Pre-measure vertical flow for scrollable round screen.
-      let cursorY = 30
+      // Pre-measure vertical flow inside 480x480 round safe area (12px inset, R=228).
+      let cursorY = 60
       const titleY = cursorY
       cursorY += 30
       const statusY = cursorY
-      cursorY += 34
+      cursorY += 32
 
       const hasUser = Boolean(this.state.userText)
       let userCardY = cursorY
@@ -234,14 +234,14 @@ Page(
 
       const museCardY = cursorY
       const showMuseText = this.state.bodyText || (this.state.busy ? 'Waiting for reply...' : DEFAULT_MUSE_TEXT)
-      const museTextH = this.measureTextHeight(showMuseText, 22, innerW, hasUser ? 68 : 112)
+      const museTextH = this.measureTextHeight(showMuseText, 22, innerW, hasUser ? 64 : 96)
       const hasTime = Boolean(this.state.lastReplyTime)
       const museCardH = museTextH + 36 + (hasTime ? 20 : 0)
-      cursorY += museCardH + 16
+      cursorY += museCardH + 18
 
       const btnY = cursorY
       const btnH = 52
-      const pageH = Math.max(SCREEN.SIZE, btnY + btnH + 74)
+      const pageH = Math.max(SCREEN.SIZE, btnY + btnH + 92)
 
       // Pure black AMOLED background
       this.addWidget(widget.FILL_RECT, {
@@ -252,11 +252,11 @@ Page(
         color: COLORS.BG,
       })
 
-      // Compact header
+      // Compact header (inside safe chord at y=60)
       this.addWidget(widget.TEXT, {
-        x: 90,
+        x: 112,
         y: titleY,
-        w: 300,
+        w: 256,
         h: 28,
         color: COLORS.ACCENT,
         text_size: 22,
@@ -265,11 +265,11 @@ Page(
         text: 'Muse Connector',
       })
 
-      // Color-coded status line
+      // Color-coded status line (inside safe chord at y=90)
       this.state.statusWidget = this.addWidget(widget.TEXT, {
-        x: 90,
+        x: 96,
         y: statusY,
-        w: 300,
+        w: 288,
         h: 26,
         color: this.state.statusColor,
         text_size: 20,
@@ -360,11 +360,11 @@ Page(
         })
       }
 
-      // Compact action row: Speak, Type, Ping (344px total, centered inside 480px circle)
+      // Compact action row: Speak, Type, Ping (336px total, centered inside 480px circle)
       this.addWidget(widget.BUTTON, {
-        x: 68,
+        x: 72,
         y: btnY,
-        w: 136,
+        w: 132,
         h: btnH,
         radius: 26,
         normal_color: COLORS.TEAL,
@@ -380,7 +380,7 @@ Page(
       this.addWidget(widget.BUTTON, {
         x: 214,
         y: btnY,
-        w: 98,
+        w: 96,
         h: btnH,
         radius: 26,
         normal_color: COLORS.SURFACE,
@@ -394,9 +394,9 @@ Page(
       })
 
       this.addWidget(widget.BUTTON, {
-        x: 322,
+        x: 320,
         y: btnY,
-        w: 90,
+        w: 88,
         h: btnH,
         radius: 26,
         normal_color: COLORS.SURFACE,
