@@ -561,12 +561,43 @@ def _get_composer_label(composer: Any) -> str:
         return ""
 
 
+def _get_composer_runtime_id(composer: Any) -> str:
+    try:
+        rid = composer.element_info.runtime_id
+        return str(tuple(rid)) if rid is not None else "none"
+    except Exception:
+        return "none"
+
+
+def _log_composer_transition(tag: str, old_comp: Any | None, new_comp: Any) -> None:
+    old_info = (
+        f"label={_get_composer_label(old_comp)!r} rect={_rect_str(old_comp)} rid={_get_composer_runtime_id(old_comp)}"
+        if old_comp is not None
+        else "none"
+    )
+    new_info = (
+        f"label={_get_composer_label(new_comp)!r} rect={_rect_str(new_comp)} rid={_get_composer_runtime_id(new_comp)}"
+    )
+    log("INFO", f"Composer refresh [{tag}]: old=({old_info}) -> new=({new_info})")
+
+
 def _get_composer_value(composer: Any) -> str:
+    """Read composer text via get_value() / ValuePattern (never TextPattern placeholder)."""
     try:
         val = composer.get_value()
-        return val if isinstance(val, str) else ""
+        if isinstance(val, str):
+            return val
     except Exception:
-        return ""
+        pass
+    try:
+        val_pat = getattr(composer, "iface_value", None)
+        if val_pat is not None:
+            v = val_pat.CurrentValue
+            if isinstance(v, str):
+                return v
+    except Exception:
+        pass
+    return ""
 
 
 def _extract_side_chat_name(label: str) -> str | None:
@@ -1043,78 +1074,114 @@ def _paste_and_verify(
     send_keys: Any,
     pyperclip: Any,
     text: str,
-) -> tuple[float, str | None]:
-    """Focus Muse, click composer, paste (3 retries) with send_keys fallback, and verify."""
+    desktop: Any | None = None,
+) -> tuple[float, str | None, Any, Any, Any]:
+    """Focus Muse, click fresh composer, paste (3 retries + send_keys fallback), and verify.
+
+    Returns (paste_ms, previous_clipboard_to_restore, win, doc, composer).
+    """
     previous_clipboard: str | None = None
     try:
         previous_clipboard = pyperclip.paste()
     except Exception:
         previous_clipboard = None
 
+    cur_win = win
+    cur_doc = _SURFACE_CACHE.doc
+    cur_comp = composer
+
+    def _refresh_composer(tag: str) -> None:
+        nonlocal cur_win, cur_doc, cur_comp
+        if desktop is None:
+            return
+        old_c = cur_comp
+        _SURFACE_CACHE.clear()
+        new_win, new_doc, new_comp, _new_chat, _kind = _SURFACE_CACHE.resolve(desktop, force_refresh=True)
+        cur_win, cur_doc, cur_comp = new_win, new_doc, new_comp
+        _log_composer_transition(tag, old_c, cur_comp)
+
     t0 = time.monotonic()
     for attempt in range(1, 4):
         t_att = time.monotonic()
-        fg_ok = _bring_window_to_foreground(win)
-        clicked = _click_composer_center(composer)
-        try:
-            composer.set_focus()
-        except Exception as exc:
-            log("WARN", f"composer.set_focus() failed on attempt {attempt}: {exc}")
+        fg_ok = _bring_window_to_foreground(cur_win)
+        clicked = _click_composer_center(cur_comp)
         time.sleep(FOCUS_SETTLE_SECONDS)
-        focused = _is_composer_focused(composer)
+        focused = _is_composer_focused(cur_comp)
+        if focused is False:
+            try:
+                cur_comp.set_focus()
+                time.sleep(FOCUS_SETTLE_SECONDS)
+                focused = _is_composer_focused(cur_comp)
+            except Exception as exc:
+                log("WARN", f"composer.set_focus() failed on attempt {attempt}: {exc}")
+
+        # Only clear existing text if composer is actually non-empty.
+        if _get_composer_value(cur_comp).strip():
+            send_keys("^a")
+            time.sleep(0.04)
+            send_keys("{BACKSPACE}")
+            time.sleep(0.04)
 
         pyperclip.copy(text)
         time.sleep(CLIPBOARD_SETTLE_SECONDS)
-        send_keys("^a{BACKSPACE}")
-        time.sleep(0.02)
         send_keys("^v")
-        time.sleep(PASTE_TO_SEND_SECONDS)
+        time.sleep(0.1)
 
-        val = _get_composer_value(composer)
+        val = _get_composer_value(cur_comp)
         ok = _composer_contains_prompt(val, text)
         att_ms = (time.monotonic() - t_att) * 1000
         log(
             "INFO" if ok else "WARN",
             f"Paste attempt {attempt}/3 ({att_ms:.0f}ms): fg_ok={fg_ok} clicked={clicked} "
-            f"focused={focused} composer_len={len(val)} verified={ok}",
+            f"focused={focused} rid={_get_composer_runtime_id(cur_comp)} composer_len={len(val)} verified={ok}",
         )
         if ok:
             paste_ms = (time.monotonic() - t0) * 1000
             log("INFO", f"Stage paste={paste_ms:.0f}ms method=ctrl-v verified=True attempt={attempt}")
-            return paste_ms, previous_clipboard
+            return paste_ms, previous_clipboard, cur_win, cur_doc, cur_comp
 
         if attempt < 3:
+            if not val.strip() and desktop is not None:
+                try:
+                    _refresh_composer(f"paste-retry-{attempt + 1}")
+                except Exception as exc:
+                    log("WARN", f"Composer re-resolve failed before retry {attempt + 1}: {exc}")
             time.sleep(0.12)
 
     # Final fallback: literal send_keys typing (only if all 3 Ctrl+V attempts failed).
     t_fb = time.monotonic()
     log("WARN", "All 3 Ctrl+V paste attempts failed; trying send_keys typing fallback")
     try:
-        fg_ok = _bring_window_to_foreground(win)
-        clicked = _click_composer_center(composer)
+        if desktop is not None:
+            try:
+                _refresh_composer("send-keys-fallback")
+            except Exception:
+                pass
+        fg_ok = _bring_window_to_foreground(cur_win)
+        clicked = _click_composer_center(cur_comp)
         try:
-            composer.set_focus()
+            cur_comp.set_focus()
         except Exception:
             pass
         time.sleep(FOCUS_SETTLE_SECONDS)
-        focused = _is_composer_focused(composer)
+        focused = _is_composer_focused(cur_comp)
         send_keys("^a{BACKSPACE}")
         time.sleep(0.02)
         send_keys(_escape_send_keys(text), with_spaces=True, pause=0.004)
         time.sleep(PASTE_TO_SEND_SECONDS)
 
-        val = _get_composer_value(composer)
+        val = _get_composer_value(cur_comp)
         ok = _composer_contains_prompt(val, text)
         fb_ms = (time.monotonic() - t_fb) * 1000
         log(
             "INFO" if ok else "ERROR",
             f"Fallback send_keys ({fb_ms:.0f}ms): fg_ok={fg_ok} clicked={clicked} "
-            f"focused={focused} composer_len={len(val)} verified={ok}",
+            f"focused={focused} rid={_get_composer_runtime_id(cur_comp)} composer_len={len(val)} verified={ok}",
         )
         if ok:
             paste_ms = (time.monotonic() - t0) * 1000
             log("INFO", f"Stage paste={paste_ms:.0f}ms method=send_keys verified=True")
-            return paste_ms, previous_clipboard
+            return paste_ms, previous_clipboard, cur_win, cur_doc, cur_comp
     except Exception as exc:
         log("ERROR", f"Fallback send_keys error: {type(exc).__name__}: {exc}")
 
@@ -1414,14 +1481,15 @@ def ask_muse_with_context(
     desktop = Desktop(backend="uia")
 
     try:
-        win, doc, _composer, _chat_group, _kind = _SURFACE_CACHE.resolve(desktop)
+        win, doc, composer, _chat_group, _kind = _SURFACE_CACHE.resolve(desktop)
     except Exception as exc:
         log("WARN", f"Cached surface failed ({exc}); refreshing UIA scan")
         _SURFACE_CACHE.clear()
-        win, doc, _composer, _chat_group, _kind = _SURFACE_CACHE.resolve(desktop, force_refresh=True)
+        win, doc, composer, _chat_group, _kind = _SURFACE_CACHE.resolve(desktop, force_refresh=True)
 
     _run_with_timeout("foreground", lambda: _bring_window_to_foreground(win), STEP_TIMEOUT_FOCUS)
 
+    old_composer = composer
     composer, chat_group, previous_chat, switch_ms = _switch_to_main_chat(doc)
     _wait_for_composer_clear(composer)
 
@@ -1430,11 +1498,18 @@ def ask_muse_with_context(
         _wait_for_messages_loaded(doc, chat_group, timeout_seconds=BASELINE_LOAD_TIMEOUT_SECONDS)
     )
 
-    # 2. Paste and verify text actually landed in composer (3 retries + send_keys fallback).
-    paste_ms, previous_clipboard = _run_with_timeout(
+    # 1b. Force fresh re-resolve of surface/composer/chat after switch & baseline load.
+    _SURFACE_CACHE.clear()
+    win, doc, composer, chat_group, _kind = _SURFACE_CACHE.resolve(desktop, force_refresh=True)
+    _log_composer_transition("post-baseline", old_composer, composer)
+    if _get_composer_label(composer) != MAIN_CHAT_COMPOSER_LABEL:
+        raise MainChatSwitchError("Could not switch to main chat")
+
+    # 2. Paste and verify text actually landed in fresh composer (3 retries + send_keys fallback).
+    paste_ms, previous_clipboard, win, doc, composer = _run_with_timeout(
         "paste-verify",
-        lambda: _paste_and_verify(win, composer, send_keys, pyperclip, prompt_text),
-        STEP_TIMEOUT_FOCUS + STEP_TIMEOUT_SEND + 6.0,
+        lambda: _paste_and_verify(win, composer, send_keys, pyperclip, prompt_text, desktop=desktop),
+        STEP_TIMEOUT_FOCUS + STEP_TIMEOUT_SEND + 10.0,
     )
 
     # 3. Submit and verify message left composer & appeared/started generating (1 Enter retry).
@@ -1478,6 +1553,72 @@ def ask_muse(text: str, timeout_seconds: float = REPLY_TIMEOUT_SECONDS) -> str:
     if doc is not None and previous_chat:
         _switch_back_to_chat(doc, previous_chat)
     return reply
+
+
+def paste_test_muse() -> int:
+    """Switch to Main chat, paste a harmless marker, verify len>0, clear WITHOUT sending, switch back."""
+    t0 = time.monotonic()
+    marker = "__trex3_paste_test__"
+    Desktop, send_keys, pyperclip = _import_uia()
+    desktop = Desktop(backend="uia")
+
+    win, doc, old_composer, _chat_group, kind = _SURFACE_CACHE.resolve(desktop, force_refresh=True)
+    _run_with_timeout("foreground", lambda: _bring_window_to_foreground(win), STEP_TIMEOUT_FOCUS)
+
+    composer, chat_group, previous_chat, switch_ms = _switch_to_main_chat(doc)
+    _wait_for_composer_clear(composer)
+    chat_group, before_messages, _last_hash, _asst_count, baseline_ms = (
+        _wait_for_messages_loaded(doc, chat_group, timeout_seconds=BASELINE_LOAD_TIMEOUT_SECONDS)
+    )
+
+    # Force fresh re-resolve after switch + baseline.
+    _SURFACE_CACHE.clear()
+    win, doc, composer, chat_group, kind = _SURFACE_CACHE.resolve(desktop, force_refresh=True)
+    _log_composer_transition("paste-test-fresh", old_composer, composer)
+    if _get_composer_label(composer) != MAIN_CHAT_COMPOSER_LABEL:
+        raise MainChatSwitchError("Could not switch to main chat")
+
+    paste_ms, previous_clipboard, win, doc, composer = _run_with_timeout(
+        "paste-test",
+        lambda: _paste_and_verify(win, composer, send_keys, pyperclip, marker, desktop=desktop),
+        STEP_TIMEOUT_FOCUS + STEP_TIMEOUT_SEND + 10.0,
+    )
+    val_after_paste = _get_composer_value(composer)
+
+    # Clear marker WITHOUT sending.
+    try:
+        _bring_window_to_foreground(win)
+        _click_composer_center(composer)
+        time.sleep(0.05)
+        send_keys("^a")
+        time.sleep(0.05)
+        send_keys("{BACKSPACE}")
+        time.sleep(0.1)
+        cleared_ok = not _get_composer_value(composer).strip()
+        if not cleared_ok:
+            try:
+                composer.iface_value.SetValue("")
+                time.sleep(0.08)
+                cleared_ok = not _get_composer_value(composer).strip()
+            except Exception:
+                pass
+    finally:
+        if previous_clipboard is not None:
+            try:
+                pyperclip.copy(previous_clipboard)
+            except Exception:
+                pass
+
+    switch_back_ms = _switch_back_to_chat(doc, previous_chat) if previous_chat else 0.0
+    total_ms = (time.monotonic() - t0) * 1000
+    log(
+        "INFO",
+        f"Paste test OK (nothing sent): kind={kind} previous={previous_chat!r} "
+        f"pasted_len={len(val_after_paste)} cleared={cleared_ok} "
+        f"switch={switch_ms:.0f}ms baseline={baseline_ms:.0f}ms paste={paste_ms:.0f}ms "
+        f"switch_back={switch_back_ms:.0f}ms total={total_ms:.0f}ms",
+    )
+    return 0 if cleared_ok else 1
 
 
 def switch_test_muse() -> int:
@@ -1719,6 +1860,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Switch to Main chat, verify composer label == 'Message', switch back, send nothing.",
     )
     mode.add_argument(
+        "--paste-test",
+        action="store_true",
+        help="Switch to Main chat, paste harmless marker, verify, clear WITHOUT sending, switch back.",
+    )
+    mode.add_argument(
         "--ask",
         metavar="TEXT",
         help="Send a single prompt directly to Muse and print the reply.",
@@ -1755,6 +1901,13 @@ def main(argv: list[str] | None = None) -> int:
             return switch_test_muse()
         except MuseAutomationError as exc:
             log_exception("--switch-test failed", exc)
+            return 1
+
+    if args.paste_test:
+        try:
+            return paste_test_muse()
+        except MuseAutomationError as exc:
+            log_exception("--paste-test failed", exc)
             return 1
 
     if args.ask is not None:
