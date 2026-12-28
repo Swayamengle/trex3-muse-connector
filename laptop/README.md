@@ -32,18 +32,23 @@ Tasks are defined in `.vscode/tasks.json`.
 powershell -ExecutionPolicy Bypass -File laptop\watcher\build.ps1
 ```
 
-### Install Auto-start at Windows Logon (HKCU Run)
+### Install Auto-start at Windows Logon (Scheduled Task, detached from IDE)
+
+Using Task Scheduler ensures `MuseWatcher.exe` runs under `svchost.exe` — completely outside Antigravity/VS Code's Job Object, so closing the IDE never kills it:
 
 ```powershell
 $exe = (Resolve-Path 'laptop\watcher\MuseWatcher.exe').Path
-Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'Trex3MuseWatcher' -Value "`"$exe`""
-Start-Process -FilePath $exe -WindowStyle Hidden
+$action = New-ScheduledTaskAction -Execute $exe
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName 'Trex3MuseWatcher' -Action $action -Trigger $trigger -Settings $settings -Force
+Start-ScheduledTask -TaskName 'Trex3MuseWatcher'
 ```
 
 ### Uninstall Auto-start & Stop Watcher
 
 ```powershell
-Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'Trex3MuseWatcher' -ErrorAction SilentlyContinue
+Unregister-ScheduledTask -TaskName 'Trex3MuseWatcher' -Confirm:$false -ErrorAction SilentlyContinue
 Get-Process -Name 'MuseWatcher' -ErrorAction SilentlyContinue | Stop-Process -Force
 ```
 
