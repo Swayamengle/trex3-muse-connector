@@ -1,0 +1,78 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Run Connector",
+      "type": "process",
+      "command": "${workspaceFolder}/laptop/.venv/Scripts/python.exe",
+      "args": [
+        "-u",
+        "${workspaceFolder}/laptop/connector.py"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "isBackground": true,
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": false
+      }
+    },
+    {
+      "label": "Connector Dry Run",
+      "type": "process",
+      "command": "${workspaceFolder}/laptop/.venv/Scripts/python.exe",
+      "args": [
+        "-u",
+        "${workspaceFolder}/laptop/connector.py",
+        "--dry-run"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      }
+    },
+    {
+      "label": "Connector Paste Test",
+      "type": "process",
+      "command": "${workspaceFolder}/laptop/.venv/Scripts/python.exe",
+      "args": [
+        "-u",
+        "${workspaceFolder}/laptop/connector.py",
+        "--paste-test"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      }
+    },
+    {
+      "label": "Connector Approval Test",
+      "type": "process",
+      "command": "${workspaceFolder}/laptop/.venv/Scripts/python.exe",
+      "args": [
+        "-u",
+        "${workspaceFolder}/laptop/connector.py",
+        "--approval-test"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      }
+    }
+  ]
+}

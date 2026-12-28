@@ -1,31 +1,65 @@
 # laptop
 
-Windows connector program.
+Windows connector and lightweight auto-watcher for `trex3-muse-connector`.
 
-Receives prompts from the relay, pastes them into the Muse main chat in Chrome (Swayam Mengle profile), waits for Muse to finish, extracts only the new reply and returns it to the relay.
+Receives prompts from the cloud relay, switches to the Muse Windows app's **Main chat** (`Muse.Root.exe`), prefixes prompts with `Smartwatch: `, pastes and verifies submission, waits for the new reply (and relays any `Allow for this task` / `Deny` approval cards to the watch), sends the reply back, and switches back to the previous side chat.
 
-Requirements: laptop awake/unlocked, Muse open. Approval prompts cannot be approved by voice; they still need a tap on the phone or laptop.
+Requirements: laptop awake/unlocked, Muse Windows app open, and `../.env` configured locally with `RELAY_URL` and `RELAY_TOKEN` (never committed).
 
-`connector.py` uses Python stdlib only for now. It reads `RELAY_URL` and `RELAY_TOKEN` from environment variables, falling back to `../.env` (copy `.env.example` to `.env` locally; never commit `.env`). Any future dependencies go into `laptop/.venv` (already created and gitignored).
+## Run from Antigravity / VS Code (Tasks)
 
-## Run and check
+Press **`Ctrl+Shift+P`** → **`Tasks: Run Task`** and choose:
+- **`Run Connector`** — background task running `laptop/.venv/Scripts/python.exe -u laptop/connector.py`
+- **`Connector Dry Run`** — locate Muse surface, composer, and message count (sends nothing)
+- **`Connector Paste Test`** — switch to Main chat, paste a harmless marker, verify, clear without sending, switch back
+- **`Connector Approval Test`** — scan for an approval card without clicking anything
 
-Syntax check using the repo venv:
+Tasks are defined in `.vscode/tasks.json`.
+
+## Auto-start Watcher (`laptop/watcher/`)
+
+`MuseWatcher.exe` is a tiny native .NET Framework executable (~10.5 KB, zero external dependencies, compiled with built-in `csc.exe`).
+
+- Polls every **5 seconds** for **`Muse.Root`** (`Muse.Root.exe`).
+- Single-instance mutex (`Local\Trex3MuseWatcher`).
+- When Muse is open and connector is not running: launches hidden via `laptop\.venv\Scripts\pythonw.exe` (`-u laptop\connector.py`) and logs to `laptop/watcher.log` (connector logs to `laptop/connector.log`).
+- When Muse is absent for **2 consecutive polls**: stops **only** the connector process tree it started (never kills unrelated Python processes).
+- If connector crashes while Muse is open: restarts with exponential backoff (`5s` → `60s` max).
+
+### Build Watcher
 
 ```powershell
+powershell -ExecutionPolicy Bypass -File laptop\watcher\build.ps1
+```
+
+### Install Auto-start at Windows Logon (HKCU Run)
+
+```powershell
+$exe = (Resolve-Path 'laptop\watcher\MuseWatcher.exe').Path
+Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'Trex3MuseWatcher' -Value "`"$exe`""
+Start-Process -FilePath $exe -WindowStyle Hidden
+```
+
+### Uninstall Auto-start & Stop Watcher
+
+```powershell
+Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'Trex3MuseWatcher' -ErrorAction SilentlyContinue
+Get-Process -Name 'MuseWatcher' -ErrorAction SilentlyContinue | Stop-Process -Force
+```
+
+## Manual CLI Commands
+
+```powershell
+# Syntax check
 laptop\.venv\Scripts\python.exe -m py_compile laptop\connector.py
-```
 
-Run in echo mode (replies `echo: <text>` to test the relay pipe):
+# Diagnostic / dry tests (send nothing)
+laptop\.venv\Scripts\python.exe laptop\connector.py --inspect
+laptop\.venv\Scripts\python.exe laptop\connector.py --dry-run
+laptop\.venv\Scripts\python.exe laptop\connector.py --switch-test
+laptop\.venv\Scripts\python.exe laptop\connector.py --paste-test
+laptop\.venv\Scripts\python.exe laptop\connector.py --approval-test
 
-```powershell
-$env:RELAY_URL = "http://127.0.0.1:8787"
-$env:RELAY_TOKEN = "replace-with-a-long-random-secret"
+# Echo mode (no Muse UI automation)
 laptop\.venv\Scripts\python.exe laptop\connector.py --echo
-```
-
-Run in default mode (calls the `ask_muse()` TODO stub and posts the error back as the reply so the pipe remains testable until Stage 1 paste-and-read is implemented):
-
-```powershell
-laptop\.venv\Scripts\python.exe laptop\connector.py
 ```
