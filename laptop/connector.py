@@ -611,30 +611,65 @@ def _extract_side_chat_name(label: str) -> str | None:
 
 
 def _find_sidebar_button(doc: Any, target_name: str) -> Any | None:
-    """Locate a sidebar Button matching target_name (exact first, then case-insensitive)."""
+    """Locate a sidebar control matching target_name (exact, prefix, or case-insensitive)."""
     target_lower = target_name.strip().lower()
-    fallback = None
+    prefix_match = None
+    ci_match = None
+    contains_match = None
     try:
-        buttons = doc.descendants(control_type="Button")
+        elements = doc.descendants()
     except Exception:
         return None
 
-    for btn in buttons:
+    for el in elements:
         try:
-            ei = btn.element_info
+            ei = el.element_info
+            ct = ei.control_type or ""
+            if ct not in ("Button", "Hyperlink", "ListItem"):
+                continue
             name = (ei.name or "").strip()
             if not name:
                 continue
-            r = _safe_rect(btn)
+            r = _safe_rect(el)
             if r is not None and r.left >= 450:
                 continue
             if name == target_name:
-                return btn
-            if fallback is None and name.lower() == target_lower:
-                fallback = btn
+                return el
+            nl = name.lower()
+            if ci_match is None and nl == target_lower:
+                ci_match = el
+            elif prefix_match is None and nl.startswith(target_lower + " "):
+                prefix_match = el
+            elif contains_match is None and target_lower in nl:
+                contains_match = el
         except Exception:
             continue
-    return fallback
+    return ci_match or prefix_match or contains_match
+
+
+def _try_expand_sidebar(doc: Any) -> bool:
+    """Best-effort click to expand a collapsed Muse sidebar."""
+    try:
+        for el in doc.descendants():
+            ei = el.element_info
+            ct = ei.control_type or ""
+            if ct not in ("Button", "Hyperlink"):
+                continue
+            name = (ei.name or "").strip()
+            nl = name.lower()
+            r = _safe_rect(el)
+            if r is not None and r.left >= 450:
+                continue
+            if (ct == "Hyperlink" and nl == "chat") or any(
+                k in nl for k in ("expand sidebar", "open sidebar", "show sidebar", "toggle sidebar", "menu")
+            ):
+                log("INFO", f"Trying to expand sidebar via [{ct}] {name!r}")
+                _click_button_fast(el)
+                time.sleep(0.25)
+                return True
+    except Exception as exc:
+        log("WARN", f"Sidebar expand attempt failed: {exc}")
+    return False
 
 
 def _click_button_fast(btn: Any) -> None:
@@ -912,13 +947,21 @@ def _switch_to_main_chat(
         _SURFACE_CACHE.main_chat_btn = None
         btn = _find_sidebar_button(cur_doc, MAIN_CHAT_BUTTON_NAME)
         if btn is None:
+            if _try_expand_sidebar(cur_doc):
+                btn = _find_sidebar_button(cur_doc, MAIN_CHAT_BUTTON_NAME)
+        if btn is None:
             att_ms = (time.monotonic() - t_att) * 1000
             log("WARN", f"Switch attempt {attempt}/3 ({att_ms:.0f}ms): '{MAIN_CHAT_BUTTON_NAME}' button not found")
             if attempt < 3:
                 time.sleep(0.2)
             continue
 
-        log("INFO", f"Switch attempt {attempt}/3: clicking '{MAIN_CHAT_BUTTON_NAME}' (previous={previous_chat!r})")
+        matched_name = ""
+        try:
+            matched_name = (btn.element_info.name or "").strip()
+        except Exception:
+            matched_name = MAIN_CHAT_BUTTON_NAME
+        log("INFO", f"Switch attempt {attempt}/3: clicking {matched_name!r} (previous={previous_chat!r})")
         try:
             _run_with_timeout("click-main-chat", lambda: _click_button_fast(btn), STEP_TIMEOUT_SWITCH)
         except Exception as exc:
