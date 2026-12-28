@@ -1,0 +1,12 @@
+{
+  "name": "trex3-relay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cloud relay between T-Rex 3 watch and laptop Muse connector",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.js"
+  },
+  "engines": { "node": ">=18" }
+}

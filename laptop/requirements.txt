@@ -1,0 +1,2 @@
+# Python stdlib only for now.
+# Install any future libraries into laptop/.venv (already created, gitignored).
