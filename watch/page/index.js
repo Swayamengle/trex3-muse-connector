@@ -5,6 +5,7 @@ import {
   resetPageBrightTime,
   setPageBrightTime,
 } from '@zos/display'
+import { KEY_BACK, KEY_EVENT_CLICK, KEY_SELECT, offKey, onKey } from '@zos/interaction'
 import { setScrollLock } from '@zos/page'
 import {
   VIBRATOR_SCENE_NOTIFICATION,
@@ -35,6 +36,10 @@ const COLORS = {
   TEAL_PRESSED: 0x14b8a6,
   SURFACE: 0x1e293b,
   SURFACE_PRESSED: 0x334155,
+  APPROVE: 0x059669,
+  APPROVE_PRESSED: 0x10b981,
+  DENY: 0xb91c1c,
+  DENY_PRESSED: 0xdc2626,
   WHITE: 0xffffff,
   USER_TEXT: 0xe2e8f0,
   MUTED: 0x94a3b8,
@@ -57,6 +62,8 @@ Page(
       bodyText: DEFAULT_MUSE_TEXT,
       bodyColor: COLORS.MUTED,
       lastReplyTime: '',
+      pendingApproval: null,
+      decisionInFlight: false,
       keyboardOpen: false,
       destroyed: false,
       requestToken: 0,
@@ -73,6 +80,8 @@ Page(
       this.state.bodyText = DEFAULT_MUSE_TEXT
       this.state.bodyColor = COLORS.MUTED
       this.state.lastReplyTime = ''
+      this.state.pendingApproval = null
+      this.state.decisionInFlight = false
       this.state.keyboardOpen = false
       this.state.destroyed = false
       this.state.requestToken += 1
@@ -91,12 +100,40 @@ Page(
       } catch {
         // Ignore on unsupported runtime.
       }
+      try {
+        onKey({
+          callback: (key, keyEvent) => {
+            if (!this.state.pendingApproval || this.state.decisionInFlight) {
+              return false
+            }
+            if (keyEvent === KEY_EVENT_CLICK) {
+              if (key === KEY_SELECT) {
+                this.submitDecision('approve')
+                return true
+              }
+              if (key === KEY_BACK) {
+                this.submitDecision('deny')
+                return true
+              }
+            }
+            return false
+          },
+        })
+      } catch {
+        // Ignore if @zos/interaction is unavailable.
+      }
       this.render()
     },
 
     onDestroy() {
       this.state.destroyed = true
       this.state.requestToken += 1
+      this.state.pendingApproval = null
+      try {
+        offKey()
+      } catch {
+        // Ignore.
+      }
       this.closeKeyboard()
       this.restoreDisplay()
       this.stopVibration()
@@ -171,10 +208,59 @@ Page(
 
     onCall(data) {
       if (this.state.destroyed || !this.state.busy) return
-      if (data && data.method === METHODS.STATUS && data.params && typeof data.params.state === 'string') {
-        const next = data.params.state
+      if (!data || data.method !== METHODS.STATUS || !data.params) return
+
+      const next = typeof data.params.state === 'string' ? data.params.state : ''
+      const approval = data.params.approval
+      if (approval && typeof approval.id === 'string' && typeof approval.text === 'string') {
+        this.state.pendingApproval = { id: approval.id, text: approval.text }
+        this.state.decisionInFlight = false
+        this.vibrate(VIBRATOR_SCENE_NOTIFICATION)
+        this.updateView('Approval needed', COLORS.SENDING, approval.text, COLORS.WHITE)
+        return
+      }
+
+      if (next) {
         const color = next === 'Sending...' ? COLORS.SENDING : COLORS.RECEIVED
         this.setStatusOnly(next, color)
+      }
+    },
+
+    async submitDecision(decision) {
+      const pending = this.state.pendingApproval
+      if (!pending || this.state.decisionInFlight) return
+      if (decision !== 'approve' && decision !== 'deny') return
+
+      // One-time guard: clear immediately so double-tap / key bounce cannot re-send.
+      this.state.decisionInFlight = true
+      this.state.pendingApproval = null
+      this.updateView(
+        decision === 'approve' ? 'Approving...' : 'Denying...',
+        COLORS.RECEIVED,
+        'Waiting for Muse reply...',
+        COLORS.MUTED,
+      )
+
+      try {
+        const res = await this.request(
+          { method: METHODS.DECISION, params: { id: pending.id, decision } },
+          { timeout: TIMING.PING_TIMEOUT_MS },
+        )
+        if (this.state.destroyed) return
+        this.state.decisionInFlight = false
+        if (res && res.ok) {
+          this.setStatusOnly('Working...', COLORS.RECEIVED)
+          this.vibrate(VIBRATOR_SCENE_SHORT_LIGHT)
+        } else {
+          const errMsg = res && res.error ? res.error : 'Decision failed'
+          this.setStatusOnly(errMsg, COLORS.ERROR)
+          this.vibrate(VIBRATOR_SCENE_NOTIFICATION)
+        }
+      } catch {
+        if (this.state.destroyed) return
+        this.state.decisionInFlight = false
+        this.setStatusOnly('Decision error', COLORS.ERROR)
+        this.vibrate(VIBRATOR_SCENE_NOTIFICATION)
       }
     },
 
@@ -273,9 +359,10 @@ Page(
         localY += userCardH + 10
       }
 
+      const isApproval = Boolean(this.state.pendingApproval)
       const museCardY = localY
       const showMuseText = this.state.bodyText || (this.state.busy ? 'Waiting for reply...' : DEFAULT_MUSE_TEXT)
-      const hasTime = Boolean(this.state.lastReplyTime)
+      const hasTime = Boolean(this.state.lastReplyTime) && !isApproval
       const museMinTextH = hasUser ? 68 : (chatH - 44)
       const museTextH = this.measureTextHeight(showMuseText, 22, innerW, museMinTextH)
       const museCardH = museTextH + 36 + (hasTime ? 20 : 0)
@@ -338,11 +425,11 @@ Page(
         y: museCardY + 6,
         w: innerW,
         h: 20,
-        color: COLORS.ACCENT,
+        color: isApproval ? COLORS.SENDING : COLORS.ACCENT,
         text_size: 16,
         align_h: align.LEFT,
         align_v: align.CENTER_V,
-        text: 'Muse',
+        text: isApproval ? 'Approval' : 'Muse',
       })
       chatContainer.createWidget(widget.TEXT, {
         x: innerX,
@@ -380,53 +467,87 @@ Page(
       }
 
       // Fixed compact action row at bottom (328px total, inside safe chord at y=396)
-      this.addWidget(widget.BUTTON, {
-        x: 76,
-        y: btnY,
-        w: 128,
-        h: btnH,
-        radius: 26,
-        normal_color: COLORS.TEAL,
-        press_color: COLORS.TEAL_PRESSED,
-        color: COLORS.WHITE,
-        text_size: 22,
-        text: 'Speak',
-        click_func: () => {
-          this.openInput(inputType.VOICE)
-        },
-      })
+      if (isApproval) {
+        this.addWidget(widget.BUTTON, {
+          x: 76,
+          y: btnY,
+          w: 158,
+          h: btnH,
+          radius: 26,
+          normal_color: COLORS.APPROVE,
+          press_color: COLORS.APPROVE_PRESSED,
+          color: COLORS.WHITE,
+          text_size: 22,
+          text: 'Approve',
+          click_func: () => {
+            this.submitDecision('approve')
+          },
+        })
 
-      this.addWidget(widget.BUTTON, {
-        x: 214,
-        y: btnY,
-        w: 94,
-        h: btnH,
-        radius: 26,
-        normal_color: COLORS.SURFACE,
-        press_color: COLORS.SURFACE_PRESSED,
-        color: COLORS.WHITE,
-        text_size: 21,
-        text: 'Type',
-        click_func: () => {
-          this.openInput(inputType.CHAR)
-        },
-      })
+        this.addWidget(widget.BUTTON, {
+          x: 246,
+          y: btnY,
+          w: 158,
+          h: btnH,
+          radius: 26,
+          normal_color: COLORS.DENY,
+          press_color: COLORS.DENY_PRESSED,
+          color: COLORS.WHITE,
+          text_size: 22,
+          text: 'Deny',
+          click_func: () => {
+            this.submitDecision('deny')
+          },
+        })
+      } else {
+        this.addWidget(widget.BUTTON, {
+          x: 76,
+          y: btnY,
+          w: 128,
+          h: btnH,
+          radius: 26,
+          normal_color: COLORS.TEAL,
+          press_color: COLORS.TEAL_PRESSED,
+          color: COLORS.WHITE,
+          text_size: 22,
+          text: 'Speak',
+          click_func: () => {
+            this.openInput(inputType.VOICE)
+          },
+        })
 
-      this.addWidget(widget.BUTTON, {
-        x: 318,
-        y: btnY,
-        w: 86,
-        h: btnH,
-        radius: 26,
-        normal_color: COLORS.SURFACE,
-        press_color: COLORS.SURFACE_PRESSED,
-        color: COLORS.WHITE,
-        text_size: 21,
-        text: 'Ping',
-        click_func: () => {
-          this.sendPing()
-        },
-      })
+        this.addWidget(widget.BUTTON, {
+          x: 214,
+          y: btnY,
+          w: 94,
+          h: btnH,
+          radius: 26,
+          normal_color: COLORS.SURFACE,
+          press_color: COLORS.SURFACE_PRESSED,
+          color: COLORS.WHITE,
+          text_size: 21,
+          text: 'Type',
+          click_func: () => {
+            this.openInput(inputType.CHAR)
+          },
+        })
+
+        this.addWidget(widget.BUTTON, {
+          x: 318,
+          y: btnY,
+          w: 86,
+          h: btnH,
+          radius: 26,
+          normal_color: COLORS.SURFACE,
+          press_color: COLORS.SURFACE_PRESSED,
+          color: COLORS.WHITE,
+          text_size: 21,
+          text: 'Ping',
+          click_func: () => {
+            this.sendPing()
+          },
+        })
+      }
     },
 
     updateView(statusText, statusColor, bodyText, bodyColor) {
@@ -534,6 +655,8 @@ Page(
       this.state.busy = true
       this.state.userText = text
       this.state.lastReplyTime = ''
+      this.state.pendingApproval = null
+      this.state.decisionInFlight = false
       this.keepScreenAwake()
       this.updateView('Sending...', COLORS.SENDING, '', COLORS.MUTED)
 
@@ -545,6 +668,8 @@ Page(
         if (this.state.destroyed || this.state.requestToken !== token) return
 
         this.state.busy = false
+        this.state.pendingApproval = null
+        this.state.decisionInFlight = false
         this.restoreDisplay()
 
         if (res && res.ok) {

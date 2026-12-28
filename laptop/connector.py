@@ -28,6 +28,9 @@ REPLY_TIMEOUT_SECONDS = 150.0
 REPLY_POLL_SECONDS = 0.3
 REPLY_STABLE_READS = 2
 REPLY_STABLE_BUSY_READS = 3
+APPROVAL_DECISION_TIMEOUT_SECONDS = 120.0
+APPROVAL_DECISION_POLL_SECONDS = 0.5
+APPROVAL_CARD_MAX_CHARS = 300
 
 SWITCH_TIMEOUT_SECONDS = 3.0
 SWITCH_POLL_SECONDS = 0.1
@@ -1409,6 +1412,194 @@ def _extract_new_assistant_reply(
     return ""
 
 
+ALLOW_ONCE_LABELS = {"allow", "allow once", "approve", "approve once"}
+DENY_LABELS = {"deny", "reject", "decline", "don't allow", "do not allow"}
+FORBIDDEN_APPROVAL_WORDS = ("always", "remember", "forever", "session")
+
+
+def _is_allow_once_label(label: str) -> bool:
+    norm = _normalize_ws(label).lower()
+    if not norm or any(w in norm for w in FORBIDDEN_APPROVAL_WORDS):
+        return False
+    return norm in ALLOW_ONCE_LABELS
+
+
+def _is_deny_label(label: str) -> bool:
+    norm = _normalize_ws(label).lower()
+    if not norm or any(w in norm for w in FORBIDDEN_APPROVAL_WORDS):
+        return False
+    return norm in DENY_LABELS
+
+
+def _extract_card_text(container: Any, skip_labels: set[str]) -> str:
+    parts: list[str] = []
+    seen: set[str] = set()
+    try:
+        for t in container.descendants(control_type="Text"):
+            val = _normalize_ws(t.element_info.name or "")
+            if not val or val.lower() in skip_labels or val in seen:
+                continue
+            seen.add(val)
+            parts.append(val)
+    except Exception:
+        pass
+    joined = " ".join(parts).strip()
+    if len(joined) > APPROVAL_CARD_MAX_CHARS:
+        return joined[: APPROVAL_CARD_MAX_CHARS - 3].rstrip() + "..."
+    return joined
+
+
+def _scan_approval_card(doc: Any) -> dict[str, Any] | None:
+    """Scan main chat area for an Allow-once/Approve + Deny approval card.
+
+    Never selects 'Always allow' or remember options. Does not click anything.
+    """
+    allow_btns: list[tuple[str, Any]] = []
+    deny_btns: list[tuple[str, Any]] = []
+    try:
+        buttons = doc.descendants(control_type="Button")
+    except Exception:
+        return None
+
+    for btn in buttons:
+        try:
+            ei = btn.element_info
+            if not getattr(ei, "enabled", True):
+                continue
+            label = _normalize_ws(ei.name or "")
+            if not label:
+                continue
+            r = _safe_rect(btn)
+            if r is not None and (r.left < 430 or r.left > 1450):
+                continue
+            if _is_allow_once_label(label):
+                allow_btns.append((label, btn))
+            elif _is_deny_label(label):
+                deny_btns.append((label, btn))
+        except Exception:
+            continue
+
+    if not allow_btns or not deny_btns:
+        return None
+
+    # Find an allow-once + deny pair sharing a nearby ancestor container (within 4 hops).
+    for allow_label, allow_btn in reversed(allow_btns):
+        anc = allow_btn
+        for _ in range(4):
+            try:
+                anc = anc.parent()
+            except Exception:
+                anc = None
+            if anc is None:
+                break
+            try:
+                anc_rids = {
+                    str(tuple(b.element_info.runtime_id))
+                    for b in anc.descendants(control_type="Button")
+                    if b.element_info.runtime_id is not None
+                }
+            except Exception:
+                continue
+            for deny_label, deny_btn in deny_btns:
+                try:
+                    deny_rid = str(tuple(deny_btn.element_info.runtime_id))
+                except Exception:
+                    continue
+                if deny_rid in anc_rids:
+                    skip = {allow_label.lower(), deny_label.lower()}
+                    card_text = _extract_card_text(anc, skip) or "Approval requested in Muse"
+                    return {
+                        "text": card_text,
+                        "card_hash": _text_hash(card_text),
+                        "allow_label": allow_label,
+                        "deny_label": deny_label,
+                        "allow_btn": allow_btn,
+                        "deny_btn": deny_btn,
+                        "container": anc,
+                    }
+    return None
+
+
+def _handle_pending_approval(
+    doc: Any,
+    card: dict[str, Any],
+    relay_url: str,
+    relay_token: str,
+    job_id: str,
+) -> str:
+    """Post approval card to relay, poll decision every 500ms up to 120s, click fresh match."""
+    card_hash = card["card_hash"]
+    t0 = time.monotonic()
+    try:
+        post_approval(relay_url, relay_token, job_id, card["text"], card_hash)
+        log("INFO", f"Posted approval request job={job_id} hash={card_hash} ({len(card['text'])} chars)")
+    except Exception as exc:
+        log_exception(f"Failed to post approval for job {job_id}", exc)
+        return "post-failed"
+
+    deadline = t0 + APPROVAL_DECISION_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        try:
+            decision = get_decision(relay_url, relay_token, job_id)
+        except Exception as exc:
+            log("WARN", f"Decision poll error job={job_id}: {exc}")
+            time.sleep(APPROVAL_DECISION_POLL_SECONDS)
+            continue
+
+        if decision in ("approve", "deny"):
+            log("INFO", f"Decision received job={job_id} decision={decision} after {(time.monotonic() - t0):.2f}s")
+            # Re-scan fresh elements right before clicking and verify exact card hash.
+            fresh = _run_with_timeout(
+                "rescan-approval",
+                lambda: _scan_approval_card(doc),
+                STEP_TIMEOUT_POLL_READ,
+            )
+            if fresh is None:
+                log("WARN", f"Approval card disappeared before clicking (job={job_id}, hash={card_hash})")
+                return "card-gone"
+            if fresh["card_hash"] != card_hash:
+                log("WARN", f"Approval card hash changed ({card_hash} != {fresh['card_hash']}); refusing to click")
+                return "hash-mismatch"
+
+            target_btn = fresh["allow_btn"] if decision == "approve" else fresh["deny_btn"]
+            target_label = fresh["allow_label"] if decision == "approve" else fresh["deny_label"]
+            if decision == "approve" and not _is_allow_once_label(target_label):
+                log("ERROR", f"Refusing unsafe allow button label: {target_label!r}")
+                return "unsafe-label"
+            if decision == "deny" and not _is_deny_label(target_label):
+                log("ERROR", f"Refusing unsafe deny button label: {target_label!r}")
+                return "unsafe-label"
+
+            log("INFO", f"Clicking approval button {target_label!r} (decision={decision}, hash={card_hash})")
+            _run_with_timeout("click-approval", lambda: _click_button_fast(target_btn), STEP_TIMEOUT_SWITCH)
+
+            # Verify card disappeared (up to 3s).
+            gone_deadline = time.monotonic() + 3.0
+            while time.monotonic() < gone_deadline:
+                check = _scan_approval_card(doc)
+                if check is None or check["card_hash"] != card_hash:
+                    log("INFO", f"Approval card cleared after {decision} (total={(time.monotonic() - t0):.2f}s)")
+                    return f"clicked-{decision}"
+                time.sleep(0.2)
+            log("WARN", f"Approval button clicked ({decision}) but card still visible after 3s")
+            return f"clicked-{decision}-unverified"
+
+        # Stop waiting if user already clicked it directly on laptop/phone.
+        still_there = _run_with_timeout(
+            "check-approval-gone",
+            lambda: _scan_approval_card(doc),
+            STEP_TIMEOUT_POLL_READ,
+        )
+        if still_there is None or still_there["card_hash"] != card_hash:
+            log("INFO", f"Approval card resolved externally (job={job_id}, hash={card_hash})")
+            return "resolved-externally"
+
+        time.sleep(APPROVAL_DECISION_POLL_SECONDS)
+
+    log("WARN", f"Approval decision timed out after {APPROVAL_DECISION_TIMEOUT_SECONDS:.0f}s (job={job_id}); did NOT click anything")
+    return "timeout"
+
+
 def _wait_for_reply(
     doc: Any,
     composer: Any,
@@ -1418,6 +1609,9 @@ def _wait_for_reply(
     before_last_hash: str,
     submission_verified: bool,
     timeout_seconds: float = REPLY_TIMEOUT_SECONDS,
+    relay_url: str | None = None,
+    relay_token: str | None = None,
+    job_id: str | None = None,
 ) -> tuple[str, float, float]:
     """Poll every 300ms for a verified NEW reply (count > baseline or hash != baseline)."""
     if not submission_verified:
@@ -1432,16 +1626,18 @@ def _wait_for_reply(
     first_candidate_ms = -1.0
     current_group = chat_group
     next_progress_log = started + 10.0
+    handled_approval_hashes: set[str] = set()
 
     while time.monotonic() < deadline:
-        def _poll_once() -> tuple[Any | None, list[dict[str, str]], bool]:
+        def _poll_once() -> tuple[Any | None, list[dict[str, str]], bool, dict[str, Any] | None]:
             grp = current_group if current_group is not None else _find_chat_messages_group(doc)
             msgs = _read_messages(grp) if grp is not None else []
             busy = _is_composer_generating(composer) or _has_active_status_bar(grp)
-            return grp, msgs, busy
+            card = _scan_approval_card(doc) if (relay_url and relay_token and job_id) else None
+            return grp, msgs, busy, card
 
         try:
-            current_group, current_messages, generating = _run_with_timeout(
+            current_group, current_messages, generating, approval_card = _run_with_timeout(
                 "poll-reply",
                 _poll_once,
                 STEP_TIMEOUT_POLL_READ,
@@ -1450,6 +1646,20 @@ def _wait_for_reply(
             log("WARN", f"Poll read failed ({exc}); re-finding chat container")
             current_group = None
             time.sleep(REPLY_POLL_SECONDS)
+            continue
+
+        if (
+            approval_card is not None
+            and relay_url
+            and relay_token
+            and job_id
+            and approval_card["card_hash"] not in handled_approval_hashes
+        ):
+            handled_approval_hashes.add(approval_card["card_hash"])
+            outcome = _handle_pending_approval(doc, approval_card, relay_url, relay_token, job_id)
+            log("INFO", f"Approval handling finished: outcome={outcome}")
+            # Extend deadline if approval wait took time so reply still gets room.
+            deadline = max(deadline, time.monotonic() + 30.0)
             continue
 
         after_assistant_count = sum(1 for m in current_messages if m["role"] == "assistant")
@@ -1520,6 +1730,9 @@ def _format_watch_prompt(text: str) -> str:
 def ask_muse_with_context(
     text: str,
     timeout_seconds: float = REPLY_TIMEOUT_SECONDS,
+    relay_url: str | None = None,
+    relay_token: str | None = None,
+    job_id: str | None = None,
 ) -> tuple[str, Any | None, str | None]:
     """Send prefixed prompt into Muse main chat with full load/paste/send/old-reply verification."""
     raw_prompt = text.strip()
@@ -1582,7 +1795,7 @@ def ask_muse_with_context(
         f"(before_msgs={len(before_messages)}, assistant={before_assistant_count}, hash={before_last_hash or 'none'})",
     )
 
-    # 4. Wait only for a genuinely new assistant reply.
+    # 4. Wait only for a genuinely new assistant reply (and relay approval cards if any).
     reply, _first_ms, _stable_ms = _wait_for_reply(
         doc=doc,
         composer=composer,
@@ -1592,6 +1805,9 @@ def ask_muse_with_context(
         before_last_hash=before_last_hash,
         submission_verified=True,
         timeout_seconds=timeout_seconds,
+        relay_url=relay_url,
+        relay_token=relay_token,
+        job_id=job_id,
     )
     if not reply.strip():
         raise EmptyReplyError("Muse finished without returning a new reply.")
@@ -1670,6 +1886,25 @@ def paste_test_muse() -> int:
         f"switch_back={switch_back_ms:.0f}ms total={total_ms:.0f}ms",
     )
     return 0 if cleared_ok else 1
+
+
+def approval_test_muse() -> int:
+    """Scan Muse UIA for an approval card WITHOUT clicking or sending anything."""
+    t0 = time.monotonic()
+    Desktop, _send_keys, _pyperclip = _import_uia()
+    desktop = Desktop(backend="uia")
+    win, doc, _composer, _chat_group, kind = _SURFACE_CACHE.resolve(desktop, force_refresh=True)
+    card = _run_with_timeout("scan-approval", lambda: _scan_approval_card(doc), STEP_TIMEOUT_POLL_READ)
+    elapsed_ms = (time.monotonic() - t0) * 1000
+    log("INFO", f"Approval scan OK (nothing clicked) in {elapsed_ms:.0f}ms (kind={kind}, pid={win.element_info.process_id})")
+    if card is None:
+        log("INFO", "  No approval card currently visible.")
+        return 0
+    log("INFO", f"  FOUND card hash={card['card_hash']}")
+    log("INFO", f"  Text: {card['text']!r}")
+    log("INFO", f"  Allow button: {card['allow_label']!r}")
+    log("INFO", f"  Deny button: {card['deny_label']!r}")
+    return 0
 
 
 def switch_test_muse() -> int:
@@ -1861,6 +2096,36 @@ def fetch_next_prompt(relay_url: str, relay_token: str) -> dict[str, str] | None
         return {"id": str(data["id"]), "text": str(data["text"])}
 
 
+def post_approval(relay_url: str, relay_token: str, job_id: str, text: str, card_hash: str) -> None:
+    """Send POST /approval for a detected Muse approval card."""
+    payload = json.dumps(
+        {"id": job_id, "text": text, "options": ["approve", "deny"], "cardHash": card_hash}
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url=f"{relay_url}/approval",
+        data=payload,
+        headers=_relay_headers(relay_token, content_type="application/json"),
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=REPLY_POST_TIMEOUT_SECONDS) as resp:
+        resp.read()
+
+
+def get_decision(relay_url: str, relay_token: str, job_id: str) -> str | None:
+    """Poll GET /decision?id=... and return 'approve', 'deny', or None."""
+    req = urllib.request.Request(
+        url=f"{relay_url}/decision?id={urllib.parse.quote(job_id)}",
+        headers=_relay_headers(relay_token),
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=REPLY_POST_TIMEOUT_SECONDS) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        decision = data.get("decision")
+        if decision in ("approve", "deny"):
+            return decision
+        return None
+
+
 def post_reply(relay_url: str, relay_token: str, job_id: str, text: str) -> None:
     """Send POST /reply with the job ID and reply text."""
     payload = json.dumps({"id": job_id, "text": text}).encode("utf-8")
@@ -1916,6 +2181,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Switch to Main chat, paste harmless marker, verify, clear WITHOUT sending, switch back.",
     )
     mode.add_argument(
+        "--approval-test",
+        action="store_true",
+        help="Scan Muse UIA for an approval card without clicking or sending anything.",
+    )
+    mode.add_argument(
         "--ask",
         metavar="TEXT",
         help="Send a single prompt directly to Muse and print the reply.",
@@ -1959,6 +2229,13 @@ def main(argv: list[str] | None = None) -> int:
             return paste_test_muse()
         except MuseAutomationError as exc:
             log_exception("--paste-test failed", exc)
+            return 1
+
+    if args.approval_test:
+        try:
+            return approval_test_muse()
+        except MuseAutomationError as exc:
+            log_exception("--approval-test failed", exc)
             return 1
 
     if args.ask is not None:
@@ -2012,7 +2289,12 @@ def main(argv: list[str] | None = None) -> int:
                 reply_text = f"echo: {prompt_text}"
             else:
                 try:
-                    reply_text, prev_doc, prev_chat = ask_muse_with_context(prompt_text)
+                    reply_text, prev_doc, prev_chat = ask_muse_with_context(
+                        prompt_text,
+                        relay_url=relay_url,
+                        relay_token=relay_token,
+                        job_id=job_id,
+                    )
                 except Exception as exc:  # noqa: BLE001 - report connector errors back through relay
                     log_exception("ask_muse failed", exc)
                     reply_text = f"error: {type(exc).__name__}: {exc}"

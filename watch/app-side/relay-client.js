@@ -123,10 +123,14 @@ export function createRelayClient({
     throw new Error('fetchFn must be a function')
   }
 
-  function emitStatus(state) {
+  function emitStatus(state, approval = null) {
     if (typeof onStatus === 'function') {
       try {
-        onStatus(state)
+        if (approval) {
+          onStatus({ state, approval })
+        } else {
+          onStatus(state)
+        }
       } catch {
         // Ignore status callback errors.
       }
@@ -214,6 +218,7 @@ export function createRelayClient({
     }
 
     let lastStatus = typeof submitRes.data.status === 'string' ? submitRes.data.status : 'received'
+    let lastApprovalKey = ''
     if (lastStatus === 'received' || lastStatus === 'pending') {
       emitStatus('Received')
     } else if (lastStatus === 'working') {
@@ -221,7 +226,7 @@ export function createRelayClient({
     }
 
     const startedAt = nowFn()
-    const deadline = startedAt + pollTimeoutMs
+    let deadline = startedAt + pollTimeoutMs
 
     while (true) {
       const now = nowFn()
@@ -231,9 +236,14 @@ export function createRelayClient({
       }
 
       const elapsed = now - startedAt
-      const desiredDelay = typeof pollIntervalMs === 'number' && pollIntervalMs > 0
-        ? pollIntervalMs
-        : getAdaptivePollDelayMs(elapsed)
+      let desiredDelay
+      if (lastStatus === 'approval_pending') {
+        desiredDelay = TIMING.APPROVAL_POLL_MS
+      } else if (typeof pollIntervalMs === 'number' && pollIntervalMs > 0) {
+        desiredDelay = pollIntervalMs
+      } else {
+        desiredDelay = getAdaptivePollDelayMs(elapsed)
+      }
       const waitMs = Math.min(desiredDelay, remaining)
       await sleepFn(waitMs)
 
@@ -265,6 +275,24 @@ export function createRelayClient({
         return { ok: true, reply }
       }
 
+      if (nextStatus === 'approval_pending') {
+        const ap = pollRes.data.approval && typeof pollRes.data.approval === 'object'
+          ? pollRes.data.approval
+          : {}
+        const apText = typeof ap.text === 'string' && ap.text.trim()
+          ? ap.text.trim()
+          : 'Approval requested in Muse'
+        const apKey = `${jobId}:${ap.cardHash || apText}`
+        if (apKey !== lastApprovalKey) {
+          lastApprovalKey = apKey
+          lastStatus = 'approval_pending'
+          // Give room for user decision + Muse finishing reply.
+          deadline = Math.max(deadline, nowFn() + pollTimeoutMs)
+          emitStatus('Approval needed', { id: jobId, text: apText })
+        }
+        continue
+      }
+
       if (nextStatus !== lastStatus) {
         lastStatus = nextStatus
         if (nextStatus === 'received' || nextStatus === 'pending') {
@@ -276,8 +304,44 @@ export function createRelayClient({
     }
   }
 
+  async function sendDecision(id, decision) {
+    const jobId = typeof id === 'string' ? id.trim() : ''
+    if (!jobId) {
+      return { ok: false, error: 'Job id is required' }
+    }
+    if (decision !== 'approve' && decision !== 'deny') {
+      return { ok: false, error: 'Decision must be approve or deny' }
+    }
+
+    const { cfg, error } = validateConfig({ requireToken: true })
+    if (error) return { ok: false, error }
+
+    const res = await doFetch({
+      url: `${cfg.relayUrl}/decision`,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${cfg.relayToken}`,
+      },
+      body: JSON.stringify({ id: jobId, decision }),
+    })
+    if (res.fetchError) {
+      return { ok: false, error: res.fetchError }
+    }
+    if (res.status < 200 || res.status >= 300) {
+      return { ok: false, error: getHttpError(res.status, res.data) }
+    }
+    return {
+      ok: true,
+      id: jobId,
+      decision,
+    }
+  }
+
   return {
     ping,
     askPrompt,
+    sendDecision,
   }
 }

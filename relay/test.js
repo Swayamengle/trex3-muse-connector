@@ -63,6 +63,7 @@ async function run() {
       id: submitted.id,
       status: 'received',
       reply: null,
+      approval: null,
     });
 
     // 5. Pickup next pending job -> marks working
@@ -83,6 +84,7 @@ async function run() {
       id: submitted.id,
       status: 'working',
       reply: null,
+      approval: null,
     });
 
     // 6. Empty queue without wait returns 204 immediately
@@ -125,6 +127,74 @@ async function run() {
     });
     assert.ok(lpElapsed < 1000, `Expected immediate long-poll wakeup, got ${lpElapsed}ms`);
 
+    // 8b. Approval request + one-time decision enforcement
+    const approvalRes = await fetch(`${baseUrl}/approval`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        id: submitted.id,
+        text: 'Allow running command?',
+        options: ['approve', 'deny'],
+      }),
+    });
+    assert.equal(approvalRes.status, 200);
+    assert.deepEqual(await approvalRes.json(), {
+      id: submitted.id,
+      status: 'approval_pending',
+    });
+
+    const pendingApprovalReply = await fetch(`${baseUrl}/reply?id=${encodeURIComponent(submitted.id)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(pendingApprovalReply.status, 200);
+    assert.deepEqual(await pendingApprovalReply.json(), {
+      id: submitted.id,
+      status: 'approval_pending',
+      reply: null,
+      approval: {
+        text: 'Allow running command?',
+        options: ['approve', 'deny'],
+        cardHash: null,
+      },
+    });
+
+    const badDecisionRes = await fetch(`${baseUrl}/decision`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ id: submitted.id, decision: 'always' }),
+    });
+    assert.equal(badDecisionRes.status, 400);
+
+    const decisionRes = await fetch(`${baseUrl}/decision`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ id: submitted.id, decision: 'approve' }),
+    });
+    assert.equal(decisionRes.status, 200);
+    assert.deepEqual(await decisionRes.json(), {
+      id: submitted.id,
+      decision: 'approve',
+      status: 'working',
+    });
+
+    // Second decision must be rejected (one-time only).
+    const dupDecisionRes = await fetch(`${baseUrl}/decision`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ id: submitted.id, decision: 'deny' }),
+    });
+    assert.equal(dupDecisionRes.status, 409);
+
+    const getDecisionRes = await fetch(`${baseUrl}/decision?id=${encodeURIComponent(submitted.id)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(getDecisionRes.status, 200);
+    assert.deepEqual(await getDecisionRes.json(), {
+      id: submitted.id,
+      status: 'working',
+      decision: 'approve',
+    });
+
     // 9. Post reply -> done
     const replyText = `echo: ${promptText}`;
     const postReplyRes = await fetch(`${baseUrl}/reply`, {
@@ -147,6 +217,11 @@ async function run() {
       id: submitted.id,
       status: 'done',
       reply: replyText,
+      approval: {
+        text: 'Allow running command?',
+        options: ['approve', 'deny'],
+        cardHash: null,
+      },
     });
 
     // 11. Oversized payload returns 413 JSON error

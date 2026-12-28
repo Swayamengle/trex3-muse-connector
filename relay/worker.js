@@ -171,6 +171,8 @@ export class RelayStore {
         text,
         status: 'received',
         reply: null,
+        approval: null,
+        decision: null,
         createdAt: Date.now(),
       });
       this.notifyWaiters();
@@ -231,6 +233,72 @@ export class RelayStore {
       return jsonResponse({ id: job.id, status: job.status }, 200);
     }
 
+    if (method === 'POST' && pathname === '/approval') {
+      const parsed = await readJsonBody(request);
+      if (parsed.error) return parsed.error;
+      const { id, text, options, cardHash } = parsed.data;
+      if (typeof id !== 'string' || !id) {
+        return jsonResponse({ error: 'Field "id" must be a non-empty string' }, 400);
+      }
+      if (typeof text !== 'string' || text.trim().length === 0) {
+        return jsonResponse({ error: 'Field "text" must be a non-empty string' }, 400);
+      }
+      const job = this.jobs.get(id);
+      if (!job) {
+        return jsonResponse({ error: 'Job not found' }, 404);
+      }
+      const cleanOptions = Array.isArray(options)
+        ? options.filter((o) => typeof o === 'string' && o.trim())
+        : ['approve', 'deny'];
+      job.approval = {
+        text: text.trim(),
+        options: cleanOptions.length > 0 ? cleanOptions : ['approve', 'deny'],
+        cardHash: typeof cardHash === 'string' ? cardHash : null,
+      };
+      job.decision = null;
+      job.status = 'approval_pending';
+      await this.persist();
+      return jsonResponse({ id: job.id, status: job.status }, 200);
+    }
+
+    if (method === 'POST' && pathname === '/decision') {
+      const parsed = await readJsonBody(request);
+      if (parsed.error) return parsed.error;
+      const { id, decision } = parsed.data;
+      if (typeof id !== 'string' || !id) {
+        return jsonResponse({ error: 'Field "id" must be a non-empty string' }, 400);
+      }
+      if (decision !== 'approve' && decision !== 'deny') {
+        return jsonResponse({ error: 'Field "decision" must be "approve" or "deny"' }, 400);
+      }
+      const job = this.jobs.get(id);
+      if (!job) {
+        return jsonResponse({ error: 'Job not found' }, 404);
+      }
+      if (job.decision !== null && job.decision !== undefined) {
+        return jsonResponse({ error: 'Decision already recorded' }, 409);
+      }
+      if (job.status !== 'approval_pending') {
+        return jsonResponse({ error: 'No approval pending for this job' }, 409);
+      }
+      job.decision = decision;
+      job.status = 'working';
+      await this.persist();
+      return jsonResponse({ id: job.id, decision: job.decision, status: job.status }, 200);
+    }
+
+    if (method === 'GET' && pathname === '/decision') {
+      const id = url.searchParams.get('id');
+      if (!id) {
+        return jsonResponse({ error: 'Query parameter "id" is required' }, 400);
+      }
+      const job = this.jobs.get(id);
+      if (!job) {
+        return jsonResponse({ error: 'Job not found' }, 404);
+      }
+      return jsonResponse({ id: job.id, status: job.status, decision: job.decision ?? null }, 200);
+    }
+
     if (method === 'GET' && pathname === '/reply') {
       const id = url.searchParams.get('id');
       if (!id) {
@@ -240,7 +308,12 @@ export class RelayStore {
       if (!job) {
         return jsonResponse({ error: 'Job not found' }, 404);
       }
-      return jsonResponse({ id: job.id, status: job.status, reply: job.reply }, 200);
+      return jsonResponse({
+        id: job.id,
+        status: job.status,
+        reply: job.reply,
+        approval: job.approval ?? null,
+      }, 200);
     }
 
     return jsonResponse({ error: 'Not found' }, 404);

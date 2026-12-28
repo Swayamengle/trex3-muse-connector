@@ -187,6 +187,8 @@ function createRelayServer(options = {}) {
           text: body.text,
           status: 'received',
           reply: null,
+          approval: null,
+          decision: null,
           createdAt: Date.now(),
         });
         sendJson(res, 201, { id, status: 'received' });
@@ -264,6 +266,79 @@ function createRelayServer(options = {}) {
         return;
       }
 
+      if (method === 'POST' && pathname === '/approval') {
+        const body = await readJsonBody(req, maxBodyBytes);
+        if (typeof body.id !== 'string' || body.id.length === 0) {
+          sendJson(res, 400, { error: 'Field "id" must be a non-empty string' });
+          return;
+        }
+        if (typeof body.text !== 'string' || body.text.trim().length === 0) {
+          sendJson(res, 400, { error: 'Field "text" must be a non-empty string' });
+          return;
+        }
+        const job = jobs.get(body.id);
+        if (!job) {
+          sendJson(res, 404, { error: 'Job not found' });
+          return;
+        }
+        const options = Array.isArray(body.options)
+          ? body.options.filter((o) => typeof o === 'string' && o.trim())
+          : ['approve', 'deny'];
+        job.approval = {
+          text: body.text.trim(),
+          options: options.length > 0 ? options : ['approve', 'deny'],
+          cardHash: typeof body.cardHash === 'string' ? body.cardHash : null,
+        };
+        job.decision = null;
+        job.status = 'approval_pending';
+        sendJson(res, 200, { id: job.id, status: job.status });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/decision') {
+        const body = await readJsonBody(req, maxBodyBytes);
+        if (typeof body.id !== 'string' || body.id.length === 0) {
+          sendJson(res, 400, { error: 'Field "id" must be a non-empty string' });
+          return;
+        }
+        if (body.decision !== 'approve' && body.decision !== 'deny') {
+          sendJson(res, 400, { error: 'Field "decision" must be "approve" or "deny"' });
+          return;
+        }
+        const job = jobs.get(body.id);
+        if (!job) {
+          sendJson(res, 404, { error: 'Job not found' });
+          return;
+        }
+        if (job.decision !== null && job.decision !== undefined) {
+          sendJson(res, 409, { error: 'Decision already recorded' });
+          return;
+        }
+        if (job.status !== 'approval_pending') {
+          sendJson(res, 409, { error: 'No approval pending for this job' });
+          return;
+        }
+        job.decision = body.decision;
+        job.status = 'working';
+        sendJson(res, 200, { id: job.id, decision: job.decision, status: job.status });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/decision') {
+        const id = url.searchParams.get('id');
+        if (!id) {
+          sendJson(res, 400, { error: 'Query parameter "id" is required' });
+          return;
+        }
+        const job = jobs.get(id);
+        if (!job) {
+          sendJson(res, 404, { error: 'Job not found' });
+          return;
+        }
+        sendJson(res, 200, { id: job.id, status: job.status, decision: job.decision ?? null });
+        return;
+      }
+
       if (method === 'GET' && pathname === '/reply') {
         const id = url.searchParams.get('id');
         if (!id) {
@@ -275,7 +350,12 @@ function createRelayServer(options = {}) {
           sendJson(res, 404, { error: 'Job not found' });
           return;
         }
-        sendJson(res, 200, { id: job.id, status: job.status, reply: job.reply });
+        sendJson(res, 200, {
+          id: job.id,
+          status: job.status,
+          reply: job.reply,
+          approval: job.approval ?? null,
+        });
         return;
       }
 

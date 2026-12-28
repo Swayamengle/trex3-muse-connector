@@ -18,8 +18,9 @@ AppSideService(
         settingsLib: this.settings,
         fetchTimeoutMs: TIMING.FETCH_TIMEOUT_MS,
         pollTimeoutMs: TIMING.POLL_TIMEOUT_MS,
-        onStatus: (state) => {
-          this.call({ method: METHODS.STATUS, params: { state } }).catch(() => {
+        onStatus: (payload) => {
+          const params = payload && typeof payload === 'object' ? payload : { state: payload }
+          this.call({ method: METHODS.STATUS, params }).catch(() => {
             // Best-effort live ack status; ignore transient send errors.
           })
         },
@@ -54,6 +55,10 @@ AppSideService(
 
           case METHODS.PROMPT:
             res(null, await client.askPrompt(params.text))
+            return
+
+          case METHODS.DECISION:
+            res(null, await client.sendDecision(params.id, params.decision))
             return
 
           default:

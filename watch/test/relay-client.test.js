@@ -87,9 +87,11 @@ test('constants use exact settingsStorage keys, methods, and adaptive polling in
   assert.equal(constants.METHODS.PING, 'ping');
   assert.equal(constants.METHODS.PROMPT, 'prompt');
   assert.equal(constants.METHODS.STATUS, 'status');
+  assert.equal(constants.METHODS.DECISION, 'decision');
   assert.equal(constants.TIMING.POLL_FAST_MS, 500);
   assert.equal(constants.TIMING.POLL_MEDIUM_MS, 1000);
   assert.equal(constants.TIMING.POLL_SLOW_MS, 2000);
+  assert.equal(constants.TIMING.APPROVAL_POLL_MS, 500);
   assert.equal(constants.TIMING.POLL_TIMEOUT_MS, 150000);
   assert.equal(constants.TIMING.REQUEST_TIMEOUT_MS, 300000);
   assert.equal(constants.MISSING_SETTINGS_ERROR, 'Set relay URL and token in Zepp app settings');
