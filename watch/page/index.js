@@ -28,36 +28,39 @@ import { LIMITS, METHODS, SCREEN, TIMING } from '../utils/constants.js'
 
 const COLORS = {
   BG: 0x000000,
-  CARD: 0x0f172a,
+  USER_CARD: 0x111827,
+  MUSE_CARD: 0x0f172a,
   ACCENT: 0x4fd1c5,
   TEAL: 0x0f766e,
   TEAL_PRESSED: 0x14b8a6,
   SURFACE: 0x1e293b,
   SURFACE_PRESSED: 0x334155,
   WHITE: 0xffffff,
-  MUTED: 0xcbd5e1,
-  OK: 0x34d399,
-  WARN: 0xf59e0b,
+  USER_TEXT: 0xe2e8f0,
+  MUTED: 0x94a3b8,
+  IDLE: 0xcbd5e1,
+  SENDING: 0xf59e0b,
+  RECEIVED: 0x38bdf8,
+  DONE: 0x34d399,
   ERROR: 0xf87171,
 }
 
-const DEFAULT_BODY_TEXT = 'Tap Speak to ask Muse, Type to enter text, or Ping to check relay.'
+const DEFAULT_MUSE_TEXT = 'Tap Speak to ask Muse, Type as fallback, or Ping to check relay.'
 
 Page(
   BasePage({
     state: {
       busy: false,
       statusText: 'Ready',
-      statusColor: COLORS.OK,
-      bodyText: DEFAULT_BODY_TEXT,
+      statusColor: COLORS.IDLE,
+      userText: '',
+      bodyText: DEFAULT_MUSE_TEXT,
       bodyColor: COLORS.MUTED,
       lastReplyTime: '',
       keyboardOpen: false,
       destroyed: false,
       requestToken: 0,
       statusWidget: null,
-      bodyWidget: null,
-      bodyCardWidget: null,
       vibrator: null,
       widgets: [],
     },
@@ -65,16 +68,15 @@ Page(
     onInit() {
       this.state.busy = false
       this.state.statusText = 'Ready'
-      this.state.statusColor = COLORS.OK
-      this.state.bodyText = DEFAULT_BODY_TEXT
+      this.state.statusColor = COLORS.IDLE
+      this.state.userText = ''
+      this.state.bodyText = DEFAULT_MUSE_TEXT
       this.state.bodyColor = COLORS.MUTED
       this.state.lastReplyTime = ''
       this.state.keyboardOpen = false
       this.state.destroyed = false
       this.state.requestToken += 1
       this.state.statusWidget = null
-      this.state.bodyWidget = null
-      this.state.bodyCardWidget = null
       this.state.widgets = []
       try {
         this.state.vibrator = new Vibrator()
@@ -148,8 +150,6 @@ Page(
       const existing = this.state.widgets
       this.state.widgets = []
       this.state.statusWidget = null
-      this.state.bodyWidget = null
-      this.state.bodyCardWidget = null
       for (let i = 0; i < existing.length; i += 1) {
         try {
           deleteWidget(existing[i])
@@ -165,30 +165,12 @@ Page(
       return w
     },
 
-    measureBodyHeight(text, width) {
-      try {
-        const layout = getTextLayout(text, {
-          text_size: 22,
-          text_width: width,
-          wrapped: 1,
-        })
-        if (layout && typeof layout.height === 'number' && layout.height > 0) {
-          return Math.max(106, Math.ceil(layout.height) + 20)
-        }
-      } catch {
-        // Fallback below if getTextLayout is unavailable.
-      }
-      const charsPerLine = Math.max(12, Math.floor(width / 12))
-      const lines = text.split('\n').reduce((sum, line) => {
-        return sum + Math.max(1, Math.ceil(line.length / charsPerLine))
-      }, 0)
-      return Math.max(106, lines * 30 + 20)
-    },
-
     onCall(data) {
       if (this.state.destroyed || !this.state.busy) return
       if (data && data.method === METHODS.STATUS && data.params && typeof data.params.state === 'string') {
-        this.setStatusOnly(data.params.state, COLORS.ACCENT)
+        const next = data.params.state
+        const color = next === 'Sending...' ? COLORS.SENDING : COLORS.RECEIVED
+        this.setStatusOnly(next, color)
       }
     },
 
@@ -203,21 +185,65 @@ Page(
       }
     },
 
+    measureTextHeight(text, textSize, width, minHeight) {
+      try {
+        const layout = getTextLayout(text, {
+          text_size: textSize,
+          text_width: width,
+          wrapped: 1,
+        })
+        if (layout && typeof layout.height === 'number' && layout.height > 0) {
+          return Math.max(minHeight, Math.ceil(layout.height) + 8)
+        }
+      } catch {
+        // Fallback below if getTextLayout is unavailable.
+      }
+      const charsPerLine = Math.max(12, Math.floor(width / (textSize * 0.56)))
+      const lines = text.split('\n').reduce((sum, line) => {
+        return sum + Math.max(1, Math.ceil(line.length / charsPerLine))
+      }, 0)
+      return Math.max(minHeight, Math.ceil(lines * textSize * 1.32) + 10)
+    },
+
     render() {
       if (this.state.destroyed) return
       this.clearWidgets()
 
       const cardX = 48
-      const cardY = 108
       const cardW = 384
-      const textX = cardX + 14
-      const textW = cardW - 28
-      const bodyH = this.measureBodyHeight(this.state.bodyText, textW)
-      const speakY = cardY + bodyH + 16
-      const rowY = speakY + 90
-      const timeY = rowY + 66
-      const pageH = Math.max(SCREEN.SIZE, timeY + 46)
+      const innerX = cardX + 14
+      const innerW = cardW - 28
 
+      // Pre-measure vertical flow for scrollable round screen.
+      let cursorY = 30
+      const titleY = cursorY
+      cursorY += 30
+      const statusY = cursorY
+      cursorY += 34
+
+      const hasUser = Boolean(this.state.userText)
+      let userCardY = cursorY
+      let userTextH = 0
+      let userCardH = 0
+      if (hasUser) {
+        userCardY = cursorY
+        userTextH = this.measureTextHeight(this.state.userText, 20, innerW, 28)
+        userCardH = userTextH + 34
+        cursorY += userCardH + 10
+      }
+
+      const museCardY = cursorY
+      const showMuseText = this.state.bodyText || (this.state.busy ? 'Waiting for reply...' : DEFAULT_MUSE_TEXT)
+      const museTextH = this.measureTextHeight(showMuseText, 22, innerW, hasUser ? 68 : 112)
+      const hasTime = Boolean(this.state.lastReplyTime)
+      const museCardH = museTextH + 36 + (hasTime ? 20 : 0)
+      cursorY += museCardH + 16
+
+      const btnY = cursorY
+      const btnH = 52
+      const pageH = Math.max(SCREEN.SIZE, btnY + btnH + 74)
+
+      // Pure black AMOLED background
       this.addWidget(widget.FILL_RECT, {
         x: 0,
         y: 0,
@@ -226,63 +252,125 @@ Page(
         color: COLORS.BG,
       })
 
+      // Compact header
       this.addWidget(widget.TEXT, {
-        x: 80,
-        y: 34,
-        w: 320,
-        h: 34,
+        x: 90,
+        y: titleY,
+        w: 300,
+        h: 28,
         color: COLORS.ACCENT,
-        text_size: 26,
+        text_size: 22,
         align_h: align.CENTER_H,
         align_v: align.CENTER_V,
         text: 'Muse Connector',
       })
 
+      // Color-coded status line
       this.state.statusWidget = this.addWidget(widget.TEXT, {
         x: 90,
-        y: 68,
+        y: statusY,
         w: 300,
-        h: 32,
+        h: 26,
         color: this.state.statusColor,
-        text_size: 22,
+        text_size: 20,
         align_h: align.CENTER_H,
         align_v: align.CENTER_V,
         text_style: text_style.ELLIPSIS,
         text: this.state.statusText,
       })
 
-      this.state.bodyCardWidget = this.addWidget(widget.FILL_RECT, {
-        x: cardX,
-        y: cardY,
-        w: cardW,
-        h: bodyH,
-        radius: 18,
-        color: COLORS.CARD,
-      })
+      // User message card
+      if (hasUser) {
+        this.addWidget(widget.FILL_RECT, {
+          x: cardX,
+          y: userCardY,
+          w: cardW,
+          h: userCardH,
+          radius: 16,
+          color: COLORS.USER_CARD,
+        })
+        this.addWidget(widget.TEXT, {
+          x: innerX,
+          y: userCardY + 6,
+          w: innerW,
+          h: 20,
+          color: COLORS.MUTED,
+          text_size: 16,
+          align_h: align.LEFT,
+          align_v: align.CENTER_V,
+          text: 'You',
+        })
+        this.addWidget(widget.TEXT, {
+          x: innerX,
+          y: userCardY + 26,
+          w: innerW,
+          h: userTextH,
+          color: COLORS.USER_TEXT,
+          text_size: 20,
+          align_h: align.LEFT,
+          align_v: align.TOP,
+          text_style: text_style.WRAP,
+          text: this.state.userText,
+        })
+      }
 
-      this.state.bodyWidget = this.addWidget(widget.TEXT, {
-        x: textX,
-        y: cardY + 10,
-        w: textW,
-        h: bodyH - 20,
+      // Muse reply card (main space)
+      this.addWidget(widget.FILL_RECT, {
+        x: cardX,
+        y: museCardY,
+        w: cardW,
+        h: museCardH,
+        radius: 16,
+        color: COLORS.MUSE_CARD,
+      })
+      this.addWidget(widget.TEXT, {
+        x: innerX,
+        y: museCardY + 6,
+        w: innerW,
+        h: 20,
+        color: COLORS.ACCENT,
+        text_size: 16,
+        align_h: align.LEFT,
+        align_v: align.CENTER_V,
+        text: 'Muse',
+      })
+      this.addWidget(widget.TEXT, {
+        x: innerX,
+        y: museCardY + 28,
+        w: innerW,
+        h: museTextH,
         color: this.state.bodyColor,
         text_size: 22,
         align_h: align.LEFT,
         align_v: align.TOP,
         text_style: text_style.WRAP,
-        text: this.state.bodyText,
+        text: showMuseText,
       })
+      if (hasTime) {
+        this.addWidget(widget.TEXT, {
+          x: innerX,
+          y: museCardY + museCardH - 22,
+          w: innerW,
+          h: 18,
+          color: COLORS.MUTED,
+          text_size: 15,
+          align_h: align.LEFT,
+          align_v: align.CENTER_V,
+          text: `Last reply: ${this.state.lastReplyTime}`,
+        })
+      }
 
+      // Compact action row: Speak, Type, Ping (344px total, centered inside 480px circle)
       this.addWidget(widget.BUTTON, {
-        x: 90,
-        y: speakY,
-        w: 300,
-        h: 76,
-        radius: 38,
+        x: 68,
+        y: btnY,
+        w: 136,
+        h: btnH,
+        radius: 26,
         normal_color: COLORS.TEAL,
         press_color: COLORS.TEAL_PRESSED,
         color: COLORS.WHITE,
-        text_size: 32,
+        text_size: 22,
         text: 'Speak',
         click_func: () => {
           this.openInput(inputType.VOICE)
@@ -290,15 +378,15 @@ Page(
       })
 
       this.addWidget(widget.BUTTON, {
-        x: 80,
-        y: rowY,
-        w: 152,
-        h: 56,
-        radius: 28,
+        x: 214,
+        y: btnY,
+        w: 98,
+        h: btnH,
+        radius: 26,
         normal_color: COLORS.SURFACE,
         press_color: COLORS.SURFACE_PRESSED,
         color: COLORS.WHITE,
-        text_size: 24,
+        text_size: 21,
         text: 'Type',
         click_func: () => {
           this.openInput(inputType.CHAR)
@@ -306,34 +394,20 @@ Page(
       })
 
       this.addWidget(widget.BUTTON, {
-        x: 248,
-        y: rowY,
-        w: 152,
-        h: 56,
-        radius: 28,
+        x: 322,
+        y: btnY,
+        w: 90,
+        h: btnH,
+        radius: 26,
         normal_color: COLORS.SURFACE,
         press_color: COLORS.SURFACE_PRESSED,
         color: COLORS.WHITE,
-        text_size: 24,
+        text_size: 21,
         text: 'Ping',
         click_func: () => {
           this.sendPing()
         },
       })
-
-      if (this.state.lastReplyTime) {
-        this.addWidget(widget.TEXT, {
-          x: 120,
-          y: timeY,
-          w: 240,
-          h: 26,
-          color: COLORS.MUTED,
-          text_size: 18,
-          align_h: align.CENTER_H,
-          align_v: align.CENTER_V,
-          text: `Last reply: ${this.state.lastReplyTime}`,
-        })
-      }
     },
 
     updateView(statusText, statusColor, bodyText, bodyColor) {
@@ -371,7 +445,7 @@ Page(
             const raw = result && typeof result.data === 'string' ? result.data : ''
             const text = raw.trim()
             if (!text) {
-              this.updateView('Ready', COLORS.WARN, 'Empty text. Tap Speak or Type to try again.', COLORS.WARN)
+              this.updateView('Ready', COLORS.IDLE, 'Empty text. Tap Speak or Type to try again.', COLORS.MUTED)
               return
             }
             const clipped = text.length > LIMITS.MAX_PROMPT_CHARS
@@ -381,7 +455,7 @@ Page(
           },
           onCancel: () => {
             this.closeKeyboard()
-            this.setStatusOnly('Ready', COLORS.OK)
+            this.setStatusOnly('Ready', COLORS.IDLE)
           },
         })
       } catch {
@@ -389,7 +463,7 @@ Page(
         const msg = mode === inputType.VOICE
           ? 'Voice input unavailable. Tap Type.'
           : 'Keyboard unavailable.'
-        this.updateView('Ready', COLORS.ERROR, msg, COLORS.ERROR)
+        this.updateView('Error', COLORS.ERROR, msg, COLORS.ERROR)
         this.vibrate(VIBRATOR_SCENE_SHORT_MIDDLE)
       }
     },
@@ -399,7 +473,7 @@ Page(
       const token = this.state.requestToken + 1
       this.state.requestToken = token
       this.state.busy = true
-      this.setStatusOnly('Pinging...', COLORS.ACCENT)
+      this.setStatusOnly('Sending...', COLORS.SENDING)
 
       try {
         const res = await this.request(
@@ -413,18 +487,23 @@ Page(
           const note = res.configured
             ? `Relay OK (${res.relayHost || 'connected'})`
             : 'Relay OK, but add relayToken in Zepp app settings.'
-          this.updateView('Ready', COLORS.OK, note, res.configured ? COLORS.OK : COLORS.WARN)
+          this.updateView(
+            res.configured ? 'Relay OK' : 'Ready',
+            res.configured ? COLORS.DONE : COLORS.SENDING,
+            note,
+            res.configured ? COLORS.DONE : COLORS.SENDING,
+          )
           this.vibrate(VIBRATOR_SCENE_SHORT_LIGHT)
         } else {
           const errMsg = res && res.error ? res.error : 'Ping failed'
-          this.updateView('Ready', COLORS.ERROR, `Error: ${errMsg}`, COLORS.ERROR)
+          this.updateView('Error', COLORS.ERROR, `Error: ${errMsg}`, COLORS.ERROR)
           this.vibrate(VIBRATOR_SCENE_SHORT_MIDDLE)
         }
       } catch (err) {
         if (this.state.destroyed || this.state.requestToken !== token) return
         this.state.busy = false
         const errMsg = err && err.message ? err.message : 'Phone unreachable'
-        this.updateView('Ready', COLORS.ERROR, `Error: ${errMsg}`, COLORS.ERROR)
+        this.updateView('Error', COLORS.ERROR, `Error: ${errMsg}`, COLORS.ERROR)
         this.vibrate(VIBRATOR_SCENE_SHORT_MIDDLE)
       }
     },
@@ -434,9 +513,10 @@ Page(
       const token = this.state.requestToken + 1
       this.state.requestToken = token
       this.state.busy = true
+      this.state.userText = text
       this.state.lastReplyTime = ''
       this.keepScreenAwake()
-      this.updateView('Sending...', COLORS.ACCENT, `You: ${text}`, COLORS.MUTED)
+      this.updateView('Sending...', COLORS.SENDING, '', COLORS.MUTED)
 
       try {
         const res = await this.request(
@@ -453,11 +533,11 @@ Page(
             ? res.reply
             : '(Empty reply)'
           this.state.lastReplyTime = this.formatTimeNow()
-          this.updateView('Ready', COLORS.OK, reply, COLORS.WHITE)
+          this.updateView('Done', COLORS.DONE, reply, COLORS.WHITE)
           this.vibrate(VIBRATOR_SCENE_SHORT_LIGHT)
         } else {
           const errMsg = res && res.error ? res.error : 'Request failed'
-          this.updateView('Ready', COLORS.ERROR, `Error: ${errMsg}`, COLORS.ERROR)
+          this.updateView('Error', COLORS.ERROR, `Error: ${errMsg}`, COLORS.ERROR)
           this.vibrate(VIBRATOR_SCENE_NOTIFICATION)
         }
       } catch (err) {
@@ -465,7 +545,7 @@ Page(
         this.state.busy = false
         this.restoreDisplay()
         const errMsg = err && err.message ? err.message : 'Phone unreachable'
-        this.updateView('Ready', COLORS.ERROR, `Error: ${errMsg}`, COLORS.ERROR)
+        this.updateView('Error', COLORS.ERROR, `Error: ${errMsg}`, COLORS.ERROR)
         this.vibrate(VIBRATOR_SCENE_NOTIFICATION)
       }
     },

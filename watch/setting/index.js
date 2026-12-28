@@ -6,34 +6,60 @@ AppSettingsPage({
     const relayToken = props.settingsStorage.getItem(SETTINGS_KEYS.RELAY_TOKEN) || ''
     const hasUrl = relayUrl.trim().length > 0
     const hasToken = relayToken.trim().length > 0
-    const ready = hasUrl && hasToken
+    const configured = hasUrl && hasToken
 
     return Section(
-      {
-        title: 'Muse Connector Relay',
-      },
+      {},
       [
         View(
           {
             style: {
-              padding: '12px 16px',
-              marginBottom: '8px',
-              borderRadius: '10px',
-              backgroundColor: ready ? '#e6f4f1' : '#fff4e5',
+              padding: '14px 16px 10px',
             },
           },
           [
             Text(
               {
                 style: {
-                  fontSize: '14px',
+                  fontSize: '20px',
                   fontWeight: 'bold',
-                  color: ready ? '#0f766e' : '#b45309',
+                  color: '#0f172a',
+                  marginBottom: '4px',
                 },
               },
-              ready
-                ? 'Configured. Tap Ping on your watch to test.'
-                : 'Set relay URL and token in Zepp app settings.',
+              'Muse Connector',
+            ),
+            Text(
+              {
+                style: {
+                  fontSize: '13px',
+                  color: '#64748b',
+                },
+              },
+              'Voice bridge from Amazfit T-Rex 3 to Muse',
+            ),
+          ],
+        ),
+
+        View(
+          {
+            style: {
+              padding: '10px 14px',
+              margin: '0 16px 12px',
+              borderRadius: '10px',
+              backgroundColor: configured ? '#e6f4f1' : '#fef2f2',
+            },
+          },
+          [
+            Text(
+              {
+                style: {
+                  fontSize: '13px',
+                  fontWeight: 'bold',
+                  color: configured ? '#0f766e' : '#b91c1c',
+                },
+              },
+              configured ? 'Configured' : 'Not configured',
             ),
           ],
         ),
@@ -55,6 +81,25 @@ AppSettingsPage({
           },
         }),
 
+        View(
+          {
+            style: {
+              padding: '0 16px 12px',
+            },
+          },
+          [
+            Text(
+              {
+                style: {
+                  fontSize: '12px',
+                  color: '#64748b',
+                },
+              },
+              'Cloud relay address (https://...).',
+            ),
+          ],
+        ),
+
         TextInput({
           label: 'Relay Token',
           placeholder: 'Paste RELAY_TOKEN',
@@ -75,7 +120,7 @@ AppSettingsPage({
         View(
           {
             style: {
-              padding: '12px 16px',
+              padding: '0 16px 14px',
             },
           },
           [
@@ -84,10 +129,20 @@ AppSettingsPage({
                 style: {
                   fontSize: '12px',
                   color: '#64748b',
+                  marginBottom: '10px',
+                },
+              },
+              'Secret bearer token — stays on your phone.',
+            ),
+            Text(
+              {
+                style: {
+                  fontSize: '12px',
+                  color: '#475569',
                   lineHeight: '18px',
                 },
               },
-              'Your relay token stays on your phone in Zepp app storage and is never embedded in the watch app code. Keep Bluetooth connected; the phone can stay locked.',
+              'Your phone can stay locked while bridging. Keep Bluetooth connected between your watch and phone.',
             ),
           ],
         ),
