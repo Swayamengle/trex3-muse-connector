@@ -993,6 +993,50 @@ def _composer_contains_prompt(composer_val: str, prompt_text: str) -> bool:
     return probe in norm_val
 
 
+def _click_composer_center(composer: Any) -> bool:
+    """Click the center of the composer control so WebView2 focuses the editable input."""
+    try:
+        r = composer.rectangle()
+        cx = int((r.left + r.right) / 2)
+        cy = int((r.top + r.bottom) / 2)
+        from pywinauto import mouse
+
+        mouse.click(coords=(cx, cy))
+        return True
+    except Exception:
+        try:
+            composer.click_input()
+            return True
+        except Exception as exc:
+            log("WARN", f"Composer click failed: {exc}")
+            return False
+
+
+def _is_composer_focused(composer: Any) -> bool | None:
+    """Return UIA HasKeyboardFocus state if exposed, else None."""
+    try:
+        raw = composer.element_info.element
+        return bool(raw.CurrentHasKeyboardFocus)
+    except Exception:
+        return None
+
+
+def _escape_send_keys(text: str) -> str:
+    """Escape special pywinauto send_keys characters for safe literal typing."""
+    special = set("+^%~(){}[]")
+    out: list[str] = []
+    for ch in text:
+        if ch in special:
+            out.append("{" + ch + "}")
+        elif ch == "\r":
+            continue
+        elif ch == "\n":
+            out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _paste_and_verify(
     win: Any,
     composer: Any,
@@ -1000,10 +1044,7 @@ def _paste_and_verify(
     pyperclip: Any,
     text: str,
 ) -> tuple[float, str | None]:
-    """Paste prompt into composer and verify it landed (1 refocus+repaste retry).
-
-    Returns (paste_ms, previous_clipboard_to_restore).
-    """
+    """Focus Muse, click composer, paste (3 retries) with send_keys fallback, and verify."""
     previous_clipboard: str | None = None
     try:
         previous_clipboard = pyperclip.paste()
@@ -1011,12 +1052,17 @@ def _paste_and_verify(
         previous_clipboard = None
 
     t0 = time.monotonic()
-    for attempt in range(1, 3):
-        if attempt > 1:
-            log("WARN", "Paste verification failed; refocusing and repasting once")
-            _bring_window_to_foreground(win)
-        composer.set_focus()
+    for attempt in range(1, 4):
+        t_att = time.monotonic()
+        fg_ok = _bring_window_to_foreground(win)
+        clicked = _click_composer_center(composer)
+        try:
+            composer.set_focus()
+        except Exception as exc:
+            log("WARN", f"composer.set_focus() failed on attempt {attempt}: {exc}")
         time.sleep(FOCUS_SETTLE_SECONDS)
+        focused = _is_composer_focused(composer)
+
         pyperclip.copy(text)
         time.sleep(CLIPBOARD_SETTLE_SECONDS)
         send_keys("^a{BACKSPACE}")
@@ -1025,13 +1071,55 @@ def _paste_and_verify(
         time.sleep(PASTE_TO_SEND_SECONDS)
 
         val = _get_composer_value(composer)
-        if _composer_contains_prompt(val, text):
+        ok = _composer_contains_prompt(val, text)
+        att_ms = (time.monotonic() - t_att) * 1000
+        log(
+            "INFO" if ok else "WARN",
+            f"Paste attempt {attempt}/3 ({att_ms:.0f}ms): fg_ok={fg_ok} clicked={clicked} "
+            f"focused={focused} composer_len={len(val)} verified={ok}",
+        )
+        if ok:
             paste_ms = (time.monotonic() - t0) * 1000
-            log("INFO", f"Stage paste={paste_ms:.0f}ms verified=True attempt={attempt} chars={len(val)}")
+            log("INFO", f"Stage paste={paste_ms:.0f}ms method=ctrl-v verified=True attempt={attempt}")
             return paste_ms, previous_clipboard
 
+        if attempt < 3:
+            time.sleep(0.12)
+
+    # Final fallback: literal send_keys typing (only if all 3 Ctrl+V attempts failed).
+    t_fb = time.monotonic()
+    log("WARN", "All 3 Ctrl+V paste attempts failed; trying send_keys typing fallback")
+    try:
+        fg_ok = _bring_window_to_foreground(win)
+        clicked = _click_composer_center(composer)
+        try:
+            composer.set_focus()
+        except Exception:
+            pass
+        time.sleep(FOCUS_SETTLE_SECONDS)
+        focused = _is_composer_focused(composer)
+        send_keys("^a{BACKSPACE}")
+        time.sleep(0.02)
+        send_keys(_escape_send_keys(text), with_spaces=True, pause=0.004)
+        time.sleep(PASTE_TO_SEND_SECONDS)
+
+        val = _get_composer_value(composer)
+        ok = _composer_contains_prompt(val, text)
+        fb_ms = (time.monotonic() - t_fb) * 1000
+        log(
+            "INFO" if ok else "ERROR",
+            f"Fallback send_keys ({fb_ms:.0f}ms): fg_ok={fg_ok} clicked={clicked} "
+            f"focused={focused} composer_len={len(val)} verified={ok}",
+        )
+        if ok:
+            paste_ms = (time.monotonic() - t0) * 1000
+            log("INFO", f"Stage paste={paste_ms:.0f}ms method=send_keys verified=True")
+            return paste_ms, previous_clipboard
+    except Exception as exc:
+        log("ERROR", f"Fallback send_keys error: {type(exc).__name__}: {exc}")
+
     paste_ms = (time.monotonic() - t0) * 1000
-    log("ERROR", f"Stage paste={paste_ms:.0f}ms verified=False after 2 attempts")
+    log("ERROR", f"Stage paste={paste_ms:.0f}ms verified=False after 3 paste attempts + send_keys fallback")
     if previous_clipboard is not None:
         try:
             pyperclip.copy(previous_clipboard)
@@ -1342,11 +1430,11 @@ def ask_muse_with_context(
         _wait_for_messages_loaded(doc, chat_group, timeout_seconds=BASELINE_LOAD_TIMEOUT_SECONDS)
     )
 
-    # 2. Paste and verify text actually landed in composer (1 refocus+repaste retry).
+    # 2. Paste and verify text actually landed in composer (3 retries + send_keys fallback).
     paste_ms, previous_clipboard = _run_with_timeout(
         "paste-verify",
         lambda: _paste_and_verify(win, composer, send_keys, pyperclip, prompt_text),
-        STEP_TIMEOUT_FOCUS + STEP_TIMEOUT_SEND,
+        STEP_TIMEOUT_FOCUS + STEP_TIMEOUT_SEND + 6.0,
     )
 
     # 3. Submit and verify message left composer & appeared/started generating (1 Enter retry).
