@@ -1,0 +1,25 @@
+# Secrets and local config
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Dependencies and build output
+node_modules/
+dist/
+build/
+out/
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Zepp / Zeus build artifacts
+.zepp/
+*.zab
+
+# Logs and OS junk
+*.log
+.DS_Store
+Thumbs.db
