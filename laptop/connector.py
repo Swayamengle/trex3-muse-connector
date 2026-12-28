@@ -22,6 +22,7 @@ LONG_POLL_WAIT_SECONDS = 25
 REQUEST_TIMEOUT_SECONDS = 30.0
 REPLY_POST_TIMEOUT_SECONDS = 15.0
 RECONNECT_BACKOFF_SECONDS = 0.2
+USER_AGENT = "trex3-muse-connector/1.0"
 
 REPLY_TIMEOUT_SECONDS = 150.0
 REPLY_POLL_SECONDS = 0.3
@@ -225,8 +226,15 @@ def load_dotenv(path: Path) -> dict[str, str]:
 def load_config() -> tuple[str, str]:
     """Read RELAY_URL and RELAY_TOKEN from environment or ../.env (relative to this file)."""
     file_env = load_dotenv(ENV_FILE_PATH)
-    relay_url = (os.environ.get("RELAY_URL") or file_env.get("RELAY_URL") or "").strip().rstrip("/")
-    relay_token = (os.environ.get("RELAY_TOKEN") or file_env.get("RELAY_TOKEN") or "").strip()
+    relay_url = (
+        (os.environ.get("RELAY_URL") or file_env.get("RELAY_URL") or "")
+        .strip(" \t\r\n")
+        .rstrip("/")
+    )
+    relay_token = (
+        (os.environ.get("RELAY_TOKEN") or file_env.get("RELAY_TOKEN") or "")
+        .strip(" \t\r\n")
+    )
 
     missing = []
     if not relay_url:
@@ -1544,11 +1552,23 @@ def dry_run_muse() -> int:
     return 0
 
 
+def _relay_headers(relay_token: str, content_type: str | None = None) -> dict[str, str]:
+    """Build standard relay headers (explicit User-Agent avoids Cloudflare Python-urllib 403)."""
+    headers = {
+        "Authorization": f"Bearer {relay_token}",
+        "Accept": "application/json",
+        "User-Agent": USER_AGENT,
+    }
+    if content_type:
+        headers["Content-Type"] = content_type
+    return headers
+
+
 def fetch_next_prompt(relay_url: str, relay_token: str) -> dict[str, str] | None:
     """Long-poll GET /prompt/next?wait=25 and return job dict or None on 204."""
     req = urllib.request.Request(
         url=f"{relay_url}/prompt/next?wait={LONG_POLL_WAIT_SECONDS}",
-        headers={"Authorization": f"Bearer {relay_token}"},
+        headers=_relay_headers(relay_token),
         method="GET",
     )
     with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
@@ -1567,10 +1587,7 @@ def post_reply(relay_url: str, relay_token: str, job_id: str, text: str) -> None
     req = urllib.request.Request(
         url=f"{relay_url}/reply",
         data=payload,
-        headers={
-            "Authorization": f"Bearer {relay_token}",
-            "Content-Type": "application/json",
-        },
+        headers=_relay_headers(relay_token, content_type="application/json"),
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=REPLY_POST_TIMEOUT_SECONDS) as resp:
