@@ -1,0 +1,237 @@
+import { MISSING_SETTINGS_ERROR, SETTINGS_KEYS, TIMING } from '../utils/constants.js'
+
+const URL_PATTERN = /^(https?):\/\/([^/?#@\s]+)(\/[^?#\s]*)?$/i
+
+export function normalizeRelayUrl(raw) {
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'Invalid relay URL' }
+  }
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return { ok: false, error: MISSING_SETTINGS_ERROR }
+  }
+  if (trimmed.indexOf('?') !== -1 || trimmed.indexOf('#') !== -1) {
+    return { ok: false, error: 'Relay URL cannot have query or #' }
+  }
+  if (trimmed.indexOf('@') !== -1) {
+    return { ok: false, error: 'Relay URL cannot have credentials' }
+  }
+  const match = URL_PATTERN.exec(trimmed)
+  if (!match) {
+    return { ok: false, error: 'Relay URL must start with http:// or https://' }
+  }
+  const scheme = match[1].toLowerCase()
+  const host = match[2]
+  const rawPath = match[3] || ''
+  const path = rawPath.replace(/\/+$/, '')
+  return {
+    ok: true,
+    url: `${scheme}://${host}${path}`,
+    host,
+  }
+}
+
+export function readRelayConfig(settingsLib) {
+  const rawUrl = settingsLib && typeof settingsLib.getItem === 'function'
+    ? settingsLib.getItem(SETTINGS_KEYS.RELAY_URL)
+    : null
+  const rawToken = settingsLib && typeof settingsLib.getItem === 'function'
+    ? settingsLib.getItem(SETTINGS_KEYS.RELAY_TOKEN)
+    : null
+
+  const urlText = typeof rawUrl === 'string' ? rawUrl.trim() : ''
+  const tokenText = typeof rawToken === 'string' ? rawToken.trim() : ''
+  const urlCheck = urlText ? normalizeRelayUrl(urlText) : null
+
+  return {
+    hasUrl: Boolean(urlText),
+    hasToken: Boolean(tokenText),
+    urlError: urlCheck && !urlCheck.ok ? urlCheck.error : null,
+    relayUrl: urlCheck && urlCheck.ok ? urlCheck.url : '',
+    relayHost: urlCheck && urlCheck.ok ? urlCheck.host : '',
+    relayToken: tokenText,
+  }
+}
+
+export function parseResponseBody(body) {
+  if (body === null || body === undefined || body === '') {
+    return null
+  }
+  if (typeof body === 'object') {
+    return body
+  }
+  if (typeof body === 'string') {
+    const trimmed = body.trim()
+    if (!trimmed) return null
+    try {
+      return JSON.parse(trimmed)
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+function getHttpError(status, data) {
+  if (status === 401 || status === 403) {
+    return `HTTP ${status}: Unauthorized`
+  }
+  if (status === 404) {
+    return data && typeof data.error === 'string' && data.error.trim()
+      ? data.error.trim()
+      : 'HTTP 404: Not found'
+  }
+  if (data && typeof data.error === 'string' && data.error.trim()) {
+    return `HTTP ${status}: ${data.error.trim()}`
+  }
+  return `HTTP ${status}`
+}
+
+function getFetchError(err) {
+  const raw = err && typeof err.message === 'string' ? err.message : String(err || 'Network error')
+  if (/timeout|timed out|abort/i.test(raw)) {
+    return 'Request timed out'
+  }
+  return raw || 'Network error'
+}
+
+function defaultSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+export function createRelayClient({
+  fetchFn,
+  settingsLib,
+  sleepFn = defaultSleep,
+  nowFn = () => Date.now(),
+  fetchTimeoutMs = TIMING.FETCH_TIMEOUT_MS,
+  pollIntervalMs = TIMING.POLL_INTERVAL_MS,
+  pollTimeoutMs = TIMING.POLL_TIMEOUT_MS,
+}) {
+  if (typeof fetchFn !== 'function') {
+    throw new Error('fetchFn must be a function')
+  }
+
+  async function doFetch(options) {
+    try {
+      const response = await fetchFn({
+        timeout: fetchTimeoutMs,
+        ...options,
+      })
+      const status = typeof response.status === 'number' ? response.status : 0
+      const data = parseResponseBody(response.body)
+      return { status, data }
+    } catch (err) {
+      return { fetchError: getFetchError(err) }
+    }
+  }
+
+  function validateConfig({ requireToken }) {
+    const cfg = readRelayConfig(settingsLib)
+    if (!cfg.hasUrl || (requireToken && !cfg.hasToken)) {
+      return { error: MISSING_SETTINGS_ERROR }
+    }
+    if (cfg.urlError) {
+      return { error: cfg.urlError }
+    }
+    return { cfg }
+  }
+
+  async function ping() {
+    const { cfg, error } = validateConfig({ requireToken: false })
+    if (error) return { ok: false, error }
+
+    const res = await doFetch({
+      url: `${cfg.relayUrl}/health`,
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    })
+    if (res.fetchError) return { ok: false, error: res.fetchError }
+    if (res.status < 200 || res.status >= 300) {
+      return { ok: false, error: getHttpError(res.status, res.data) }
+    }
+    if (!res.data || res.data.ok !== true) {
+      return { ok: false, error: 'Bad /health response' }
+    }
+    return {
+      ok: true,
+      relayHost: cfg.relayHost,
+      configured: cfg.hasToken,
+    }
+  }
+
+  async function askPrompt(text) {
+    const promptText = typeof text === 'string' ? text.trim() : ''
+    if (!promptText) {
+      return { ok: false, error: 'Prompt text is empty' }
+    }
+
+    const { cfg, error } = validateConfig({ requireToken: true })
+    if (error) return { ok: false, error }
+
+    const submitRes = await doFetch({
+      url: `${cfg.relayUrl}/prompt`,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${cfg.relayToken}`,
+      },
+      body: JSON.stringify({ text: promptText }),
+    })
+    if (submitRes.fetchError) {
+      return { ok: false, error: submitRes.fetchError }
+    }
+    if (submitRes.status < 200 || submitRes.status >= 300) {
+      return { ok: false, error: getHttpError(submitRes.status, submitRes.data) }
+    }
+    const jobId = submitRes.data && typeof submitRes.data.id === 'string'
+      ? submitRes.data.id.trim()
+      : ''
+    if (!jobId) {
+      return { ok: false, error: 'Relay did not return job id' }
+    }
+
+    const deadline = nowFn() + pollTimeoutMs
+    while (true) {
+      const remaining = deadline - nowFn()
+      if (remaining <= 0) {
+        return { ok: false, error: 'Timed out waiting for reply' }
+      }
+
+      const waitMs = Math.min(pollIntervalMs, remaining)
+      await sleepFn(waitMs)
+
+      if (nowFn() >= deadline) {
+        return { ok: false, error: 'Timed out waiting for reply' }
+      }
+
+      const pollRes = await doFetch({
+        url: `${cfg.relayUrl}/reply?id=${encodeURIComponent(jobId)}`,
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${cfg.relayToken}`,
+        },
+      })
+      if (pollRes.fetchError) {
+        return { ok: false, error: pollRes.fetchError }
+      }
+      if (pollRes.status < 200 || pollRes.status >= 300) {
+        return { ok: false, error: getHttpError(pollRes.status, pollRes.data) }
+      }
+      if (!pollRes.data || typeof pollRes.data.status !== 'string') {
+        return { ok: false, error: 'Bad /reply response' }
+      }
+      if (pollRes.data.status === 'done') {
+        const reply = typeof pollRes.data.reply === 'string' ? pollRes.data.reply : ''
+        return { ok: true, reply }
+      }
+    }
+  }
+
+  return {
+    ping,
+    askPrompt,
+  }
+}
