@@ -1,0 +1,12 @@
+name = "trex3-muse-relay"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+[[durable_objects.bindings]]
+name = "RELAY_STORE"
+class_name = "RelayStore"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayStore"]

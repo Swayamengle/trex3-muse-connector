@@ -6,6 +6,7 @@ export const SETTINGS_KEYS = {
 export const METHODS = {
   PING: 'ping',
   PROMPT: 'prompt',
+  STATUS: 'status',
 }
 
 export const MISSING_SETTINGS_ERROR = 'Set relay URL and token in Zepp app settings'
@@ -14,7 +15,11 @@ export const TIMING = {
   REQUEST_TIMEOUT_MS: 300000,
   PING_TIMEOUT_MS: 15000,
   FETCH_TIMEOUT_MS: 15000,
-  POLL_INTERVAL_MS: 3000,
+  POLL_FAST_MS: 500,
+  POLL_MEDIUM_MS: 1000,
+  POLL_SLOW_MS: 2000,
+  POLL_FAST_UNTIL_MS: 10000,
+  POLL_MEDIUM_UNTIL_MS: 30000,
   POLL_TIMEOUT_MS: 150000,
 }
 

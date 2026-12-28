@@ -80,16 +80,24 @@ async function startRelay(token) {
   };
 }
 
-test('constants use exact settingsStorage keys, methods, and polling intervals', async () => {
-  const { constants } = await loadWatchModules();
+test('constants use exact settingsStorage keys, methods, and adaptive polling intervals', async () => {
+  const { constants, relayClient } = await loadWatchModules();
   assert.equal(constants.SETTINGS_KEYS.RELAY_URL, 'relayUrl');
   assert.equal(constants.SETTINGS_KEYS.RELAY_TOKEN, 'relayToken');
   assert.equal(constants.METHODS.PING, 'ping');
   assert.equal(constants.METHODS.PROMPT, 'prompt');
-  assert.equal(constants.TIMING.POLL_INTERVAL_MS, 3000);
+  assert.equal(constants.METHODS.STATUS, 'status');
+  assert.equal(constants.TIMING.POLL_FAST_MS, 500);
+  assert.equal(constants.TIMING.POLL_MEDIUM_MS, 1000);
+  assert.equal(constants.TIMING.POLL_SLOW_MS, 2000);
   assert.equal(constants.TIMING.POLL_TIMEOUT_MS, 150000);
   assert.equal(constants.TIMING.REQUEST_TIMEOUT_MS, 300000);
   assert.equal(constants.MISSING_SETTINGS_ERROR, 'Set relay URL and token in Zepp app settings');
+  assert.equal(relayClient.getAdaptivePollDelayMs(0), 500);
+  assert.equal(relayClient.getAdaptivePollDelayMs(9999), 500);
+  assert.equal(relayClient.getAdaptivePollDelayMs(10000), 1000);
+  assert.equal(relayClient.getAdaptivePollDelayMs(29999), 1000);
+  assert.equal(relayClient.getAdaptivePollDelayMs(30000), 2000);
 });
 
 test('normalizeRelayUrl accepts clean URLs and rejects invalid ones', async () => {

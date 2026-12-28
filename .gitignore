@@ -19,7 +19,8 @@ venv/
 .zepp/
 *.zab
 
-# Logs and OS junk
+# Logs and local inspection dumps
 *.log
+laptop/muse_inspect.txt
 .DS_Store
 Thumbs.db

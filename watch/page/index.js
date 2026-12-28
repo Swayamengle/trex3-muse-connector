@@ -51,6 +51,7 @@ Page(
       statusColor: COLORS.OK,
       bodyText: DEFAULT_BODY_TEXT,
       bodyColor: COLORS.MUTED,
+      lastReplyTime: '',
       keyboardOpen: false,
       destroyed: false,
       requestToken: 0,
@@ -67,6 +68,7 @@ Page(
       this.state.statusColor = COLORS.OK
       this.state.bodyText = DEFAULT_BODY_TEXT
       this.state.bodyColor = COLORS.MUTED
+      this.state.lastReplyTime = ''
       this.state.keyboardOpen = false
       this.state.destroyed = false
       this.state.requestToken += 1
@@ -183,6 +185,24 @@ Page(
       return Math.max(106, lines * 30 + 20)
     },
 
+    onCall(data) {
+      if (this.state.destroyed || !this.state.busy) return
+      if (data && data.method === METHODS.STATUS && data.params && typeof data.params.state === 'string') {
+        this.setStatusOnly(data.params.state, COLORS.ACCENT)
+      }
+    },
+
+    formatTimeNow() {
+      try {
+        const d = new Date()
+        const hh = String(d.getHours()).padStart(2, '0')
+        const mm = String(d.getMinutes()).padStart(2, '0')
+        return `${hh}:${mm}`
+      } catch {
+        return ''
+      }
+    },
+
     render() {
       if (this.state.destroyed) return
       this.clearWidgets()
@@ -195,7 +215,8 @@ Page(
       const bodyH = this.measureBodyHeight(this.state.bodyText, textW)
       const speakY = cardY + bodyH + 16
       const rowY = speakY + 90
-      const pageH = Math.max(SCREEN.SIZE, rowY + 116)
+      const timeY = rowY + 66
+      const pageH = Math.max(SCREEN.SIZE, timeY + 46)
 
       this.addWidget(widget.FILL_RECT, {
         x: 0,
@@ -299,6 +320,20 @@ Page(
           this.sendPing()
         },
       })
+
+      if (this.state.lastReplyTime) {
+        this.addWidget(widget.TEXT, {
+          x: 120,
+          y: timeY,
+          w: 240,
+          h: 26,
+          color: COLORS.MUTED,
+          text_size: 18,
+          align_h: align.CENTER_H,
+          align_v: align.CENTER_V,
+          text: `Last reply: ${this.state.lastReplyTime}`,
+        })
+      }
     },
 
     updateView(statusText, statusColor, bodyText, bodyColor) {
@@ -399,8 +434,9 @@ Page(
       const token = this.state.requestToken + 1
       this.state.requestToken = token
       this.state.busy = true
+      this.state.lastReplyTime = ''
       this.keepScreenAwake()
-      this.updateView('Sending', COLORS.ACCENT, `You: ${text}`, COLORS.MUTED)
+      this.updateView('Sending...', COLORS.ACCENT, `You: ${text}`, COLORS.MUTED)
 
       try {
         const res = await this.request(
@@ -416,12 +452,13 @@ Page(
           const reply = typeof res.reply === 'string' && res.reply.trim()
             ? res.reply
             : '(Empty reply)'
+          this.state.lastReplyTime = this.formatTimeNow()
           this.updateView('Ready', COLORS.OK, reply, COLORS.WHITE)
-          this.vibrate(VIBRATOR_SCENE_NOTIFICATION)
+          this.vibrate(VIBRATOR_SCENE_SHORT_LIGHT)
         } else {
           const errMsg = res && res.error ? res.error : 'Request failed'
           this.updateView('Ready', COLORS.ERROR, `Error: ${errMsg}`, COLORS.ERROR)
-          this.vibrate(VIBRATOR_SCENE_SHORT_MIDDLE)
+          this.vibrate(VIBRATOR_SCENE_NOTIFICATION)
         }
       } catch (err) {
         if (this.state.destroyed || this.state.requestToken !== token) return
@@ -429,7 +466,7 @@ Page(
         this.restoreDisplay()
         const errMsg = err && err.message ? err.message : 'Phone unreachable'
         this.updateView('Ready', COLORS.ERROR, `Error: ${errMsg}`, COLORS.ERROR)
-        this.vibrate(VIBRATOR_SCENE_SHORT_MIDDLE)
+        this.vibrate(VIBRATOR_SCENE_NOTIFICATION)
       }
     },
   }),

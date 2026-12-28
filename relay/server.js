@@ -4,9 +4,11 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 
 const DEFAULT_PORT = 8787;
+const DEFAULT_HOST = '0.0.0.0';
 const MAX_BODY_BYTES = 64 * 1024;
 const JOB_TTL_MS = 10 * 60 * 1000;
 const CLEANUP_INTERVAL_MS = 60 * 1000;
+const MAX_LONG_POLL_SECONDS = 25;
 
 function sha256(value) {
   return crypto.createHash('sha256').update(value, 'utf8').digest();
@@ -25,6 +27,7 @@ function isTokenValid(authHeader, expectedDigest) {
 }
 
 function sendJson(res, statusCode, payload) {
+  if (res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -35,6 +38,7 @@ function sendJson(res, statusCode, payload) {
 }
 
 function sendEmpty(res, statusCode) {
+  if (res.writableEnded || res.destroyed) return;
   res.writeHead(statusCode, {
     'Cache-Control': 'no-store',
   });
@@ -96,6 +100,13 @@ function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
   });
 }
 
+function parseWaitSeconds(rawWait) {
+  if (rawWait === null || rawWait === '') return 0;
+  const parsed = Number(rawWait);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+  return Math.min(parsed, MAX_LONG_POLL_SECONDS);
+}
+
 function createRelayServer(options = {}) {
   const token = options.token ?? process.env.RELAY_TOKEN;
   if (typeof token !== 'string' || token.length === 0) {
@@ -106,12 +117,31 @@ function createRelayServer(options = {}) {
   const maxBodyBytes = options.maxBodyBytes ?? MAX_BODY_BYTES;
   const expectedDigest = sha256(token);
   const jobs = new Map();
+  const waiters = new Set();
 
   function pruneExpired(now = Date.now()) {
     for (const [id, job] of jobs) {
       if (now - job.createdAt >= jobTtlMs) {
         jobs.delete(id);
       }
+    }
+  }
+
+  function claimNextPendingJob() {
+    for (const job of jobs.values()) {
+      if (job.status === 'received' || job.status === 'pending') {
+        job.status = 'working';
+        return job;
+      }
+    }
+    return null;
+  }
+
+  function notifyWaiters() {
+    for (const waiter of Array.from(waiters)) {
+      const job = claimNextPendingJob();
+      if (!job) break;
+      waiter.fulfill(job);
     }
   }
 
@@ -155,23 +185,61 @@ function createRelayServer(options = {}) {
         jobs.set(id, {
           id,
           text: body.text,
-          status: 'pending',
+          status: 'received',
           reply: null,
           createdAt: Date.now(),
         });
-        sendJson(res, 201, { id, status: 'pending' });
+        sendJson(res, 201, { id, status: 'received' });
+        notifyWaiters();
         return;
       }
 
       if (method === 'GET' && pathname === '/prompt/next') {
-        for (const job of jobs.values()) {
-          if (job.status === 'pending') {
-            job.status = 'working';
-            sendJson(res, 200, { id: job.id, text: job.text });
-            return;
-          }
+        const job = claimNextPendingJob();
+        if (job) {
+          sendJson(res, 200, { id: job.id, text: job.text });
+          return;
         }
-        sendEmpty(res, 204);
+
+        const waitSeconds = parseWaitSeconds(url.searchParams.get('wait'));
+        if (waitSeconds <= 0) {
+          sendEmpty(res, 204);
+          return;
+        }
+
+        let settled = false;
+        let timer = null;
+        const waiter = {
+          fulfill(nextJob) {
+            if (settled) return;
+            settled = true;
+            waiters.delete(waiter);
+            if (timer) clearTimeout(timer);
+            req.removeListener('close', onClose);
+            sendJson(res, 200, { id: nextJob.id, text: nextJob.text });
+          },
+          cancel(sendNoContent) {
+            if (settled) return;
+            settled = true;
+            waiters.delete(waiter);
+            if (timer) clearTimeout(timer);
+            req.removeListener('close', onClose);
+            if (sendNoContent) {
+              sendEmpty(res, 204);
+            }
+          },
+        };
+        const onClose = () => {
+          waiter.cancel(false);
+        };
+        waiters.add(waiter);
+        req.on('close', onClose);
+        timer = setTimeout(() => {
+          waiter.cancel(true);
+        }, Math.round(waitSeconds * 1000));
+        if (typeof timer.unref === 'function') {
+          timer.unref();
+        }
         return;
       }
 
@@ -232,6 +300,9 @@ function createRelayServer(options = {}) {
 
   server.on('close', () => {
     clearInterval(cleanupTimer);
+    for (const waiter of Array.from(waiters)) {
+      waiter.cancel(true);
+    }
   });
 
   return server;
@@ -253,10 +324,11 @@ if (require.main === module) {
     process.exit(1);
   }
 
-  server.listen(port, () => {
+  const host = (process.env.HOST || DEFAULT_HOST).trim() || DEFAULT_HOST;
+  server.listen(port, host, () => {
     const addr = server.address();
-    console.log(`relay listening on port ${addr.port}`);
+    console.log(`relay listening on ${host}:${addr.port}`);
   });
 }
 
-module.exports = { createRelayServer, MAX_BODY_BYTES, JOB_TTL_MS };
+module.exports = { createRelayServer, MAX_BODY_BYTES, JOB_TTL_MS, MAX_LONG_POLL_SECONDS };

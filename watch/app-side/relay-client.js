@@ -31,6 +31,16 @@ export function normalizeRelayUrl(raw) {
   }
 }
 
+export function getAdaptivePollDelayMs(elapsedMs) {
+  if (elapsedMs < TIMING.POLL_FAST_UNTIL_MS) {
+    return TIMING.POLL_FAST_MS
+  }
+  if (elapsedMs < TIMING.POLL_MEDIUM_UNTIL_MS) {
+    return TIMING.POLL_MEDIUM_MS
+  }
+  return TIMING.POLL_SLOW_MS
+}
+
 export function readRelayConfig(settingsLib) {
   const rawUrl = settingsLib && typeof settingsLib.getItem === 'function'
     ? settingsLib.getItem(SETTINGS_KEYS.RELAY_URL)
@@ -105,11 +115,22 @@ export function createRelayClient({
   sleepFn = defaultSleep,
   nowFn = () => Date.now(),
   fetchTimeoutMs = TIMING.FETCH_TIMEOUT_MS,
-  pollIntervalMs = TIMING.POLL_INTERVAL_MS,
+  pollIntervalMs = null,
   pollTimeoutMs = TIMING.POLL_TIMEOUT_MS,
+  onStatus = null,
 }) {
   if (typeof fetchFn !== 'function') {
     throw new Error('fetchFn must be a function')
+  }
+
+  function emitStatus(state) {
+    if (typeof onStatus === 'function') {
+      try {
+        onStatus(state)
+      } catch {
+        // Ignore status callback errors.
+      }
+    }
   }
 
   async function doFetch(options) {
@@ -192,14 +213,28 @@ export function createRelayClient({
       return { ok: false, error: 'Relay did not return job id' }
     }
 
-    const deadline = nowFn() + pollTimeoutMs
+    let lastStatus = typeof submitRes.data.status === 'string' ? submitRes.data.status : 'received'
+    if (lastStatus === 'received' || lastStatus === 'pending') {
+      emitStatus('Received')
+    } else if (lastStatus === 'working') {
+      emitStatus('Working...')
+    }
+
+    const startedAt = nowFn()
+    const deadline = startedAt + pollTimeoutMs
+
     while (true) {
-      const remaining = deadline - nowFn()
+      const now = nowFn()
+      const remaining = deadline - now
       if (remaining <= 0) {
         return { ok: false, error: 'Timed out waiting for reply' }
       }
 
-      const waitMs = Math.min(pollIntervalMs, remaining)
+      const elapsed = now - startedAt
+      const desiredDelay = typeof pollIntervalMs === 'number' && pollIntervalMs > 0
+        ? pollIntervalMs
+        : getAdaptivePollDelayMs(elapsed)
+      const waitMs = Math.min(desiredDelay, remaining)
       await sleepFn(waitMs)
 
       if (nowFn() >= deadline) {
@@ -223,9 +258,20 @@ export function createRelayClient({
       if (!pollRes.data || typeof pollRes.data.status !== 'string') {
         return { ok: false, error: 'Bad /reply response' }
       }
-      if (pollRes.data.status === 'done') {
+
+      const nextStatus = pollRes.data.status
+      if (nextStatus === 'done') {
         const reply = typeof pollRes.data.reply === 'string' ? pollRes.data.reply : ''
         return { ok: true, reply }
+      }
+
+      if (nextStatus !== lastStatus) {
+        lastStatus = nextStatus
+        if (nextStatus === 'received' || nextStatus === 'pending') {
+          emitStatus('Received')
+        } else if (nextStatus === 'working') {
+          emitStatus('Working...')
+        }
       }
     }
   }

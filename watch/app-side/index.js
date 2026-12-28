@@ -9,24 +9,26 @@ AppSideService(
     },
 
     onInit() {
-      this.state.client = createRelayClient({
+      this.state.client = this.buildClient()
+    },
+
+    buildClient() {
+      return createRelayClient({
         fetchFn: (opts) => this.fetch(opts),
         settingsLib: this.settings,
         fetchTimeoutMs: TIMING.FETCH_TIMEOUT_MS,
-        pollIntervalMs: TIMING.POLL_INTERVAL_MS,
         pollTimeoutMs: TIMING.POLL_TIMEOUT_MS,
+        onStatus: (state) => {
+          this.call({ method: METHODS.STATUS, params: { state } }).catch(() => {
+            // Best-effort live ack status; ignore transient send errors.
+          })
+        },
       })
     },
 
     getClient() {
       if (!this.state.client) {
-        this.state.client = createRelayClient({
-          fetchFn: (opts) => this.fetch(opts),
-          settingsLib: this.settings,
-          fetchTimeoutMs: TIMING.FETCH_TIMEOUT_MS,
-          pollIntervalMs: TIMING.POLL_INTERVAL_MS,
-          pollTimeoutMs: TIMING.POLL_TIMEOUT_MS,
-        })
+        this.state.client = this.buildClient()
       }
       return this.state.client
     },

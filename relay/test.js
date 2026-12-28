@@ -41,7 +41,7 @@ async function run() {
     assert.equal(wrongAuthRes.status, 401);
     assert.ok((await wrongAuthRes.json()).error);
 
-    // 3. Submit prompt -> 201 { id, status: "pending" }
+    // 3. Submit prompt -> 201 { id, status: "received" }
     const promptText = 'hello from trex3';
     const submitRes = await fetch(`${baseUrl}/prompt`, {
       method: 'POST',
@@ -52,16 +52,16 @@ async function run() {
     const submitted = await submitRes.json();
     assert.equal(typeof submitted.id, 'string');
     assert.ok(submitted.id.length > 0);
-    assert.equal(submitted.status, 'pending');
+    assert.equal(submitted.status, 'received');
 
-    // 4. Fetch reply while pending
-    const pendingReplyRes = await fetch(`${baseUrl}/reply?id=${encodeURIComponent(submitted.id)}`, {
+    // 4. Fetch reply while received (before pickup)
+    const receivedReplyRes = await fetch(`${baseUrl}/reply?id=${encodeURIComponent(submitted.id)}`, {
       headers: { Authorization: `Bearer ${token}` },
     });
-    assert.equal(pendingReplyRes.status, 200);
-    assert.deepEqual(await pendingReplyRes.json(), {
+    assert.equal(receivedReplyRes.status, 200);
+    assert.deepEqual(await receivedReplyRes.json(), {
       id: submitted.id,
-      status: 'pending',
+      status: 'received',
       reply: null,
     });
 
@@ -85,13 +85,47 @@ async function run() {
       reply: null,
     });
 
-    // 6. Empty queue returns 204
+    // 6. Empty queue without wait returns 204 immediately
     const emptyNextRes = await fetch(`${baseUrl}/prompt/next`, {
       headers: { Authorization: `Bearer ${token}` },
     });
     assert.equal(emptyNextRes.status, 204);
 
-    // 7. Post reply -> done
+    // 7. Long-poll timeout returns 204 after ~wait seconds
+    const lpTimeoutStart = Date.now();
+    const lpTimeoutRes = await fetch(`${baseUrl}/prompt/next?wait=0.2`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const lpTimeoutElapsed = Date.now() - lpTimeoutStart;
+    assert.equal(lpTimeoutRes.status, 204);
+    assert.ok(lpTimeoutElapsed >= 150, `Expected >=150ms long-poll timeout, got ${lpTimeoutElapsed}ms`);
+
+    // 8. Long-poll wakes up immediately when a new prompt arrives
+    const lpPromptText = 'instant wakeup prompt';
+    const lpStart = Date.now();
+    const lpPromise = fetch(`${baseUrl}/prompt/next?wait=5`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const lpSubmitRes = await fetch(`${baseUrl}/prompt`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ text: lpPromptText }),
+    });
+    assert.equal(lpSubmitRes.status, 201);
+    const lpSubmitted = await lpSubmitRes.json();
+    assert.equal(lpSubmitted.status, 'received');
+
+    const lpGotRes = await lpPromise;
+    const lpElapsed = Date.now() - lpStart;
+    assert.equal(lpGotRes.status, 200);
+    assert.deepEqual(await lpGotRes.json(), {
+      id: lpSubmitted.id,
+      text: lpPromptText,
+    });
+    assert.ok(lpElapsed < 1000, `Expected immediate long-poll wakeup, got ${lpElapsed}ms`);
+
+    // 9. Post reply -> done
     const replyText = `echo: ${promptText}`;
     const postReplyRes = await fetch(`${baseUrl}/reply`, {
       method: 'POST',
@@ -104,7 +138,7 @@ async function run() {
       status: 'done',
     });
 
-    // 8. Fetch completed reply
+    // 10. Fetch completed reply
     const doneReplyRes = await fetch(`${baseUrl}/reply?id=${encodeURIComponent(submitted.id)}`, {
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -115,7 +149,7 @@ async function run() {
       reply: replyText,
     });
 
-    // 9. Oversized payload returns 413 JSON error
+    // 11. Oversized payload returns 413 JSON error
     const tooBigRes = await fetch(`${baseUrl}/prompt`, {
       method: 'POST',
       headers: authHeaders,
