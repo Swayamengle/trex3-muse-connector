@@ -1455,9 +1455,24 @@ def _extract_new_assistant_reply(
     return ""
 
 
-ALLOW_ONCE_LABELS = {"allow", "allow once", "approve", "approve once"}
+ALLOW_ONCE_PRIORITY = (
+    "allow for this task",
+    "allow once",
+    "approve once",
+    "allow",
+    "approve",
+)
+ALLOW_ONCE_LABELS = set(ALLOW_ONCE_PRIORITY)
 DENY_LABELS = {"deny", "reject", "decline", "don't allow", "do not allow"}
 FORBIDDEN_APPROVAL_WORDS = ("always", "remember", "forever", "session")
+_LAST_INCOMPLETE_APPROVAL_LOG = 0.0
+
+
+def _allow_priority(label: str) -> int:
+    norm = _normalize_ws(label).lower()
+    if norm in ALLOW_ONCE_PRIORITY:
+        return ALLOW_ONCE_PRIORITY.index(norm)
+    return len(ALLOW_ONCE_PRIORITY)
 
 
 def _is_allow_once_label(label: str) -> bool:
@@ -1492,15 +1507,18 @@ def _extract_card_text(container: Any, skip_labels: set[str]) -> str:
     return joined
 
 
-def _scan_approval_card(doc: Any) -> dict[str, Any] | None:
-    """Scan main chat area for an Allow-once/Approve + Deny approval card.
+def _scan_approval_card(root: Any, log_incomplete: bool = True) -> dict[str, Any] | None:
+    """Scan whole Muse document/window for a safe Allow + Deny approval card.
 
-    Never selects 'Always allow' or remember options. Does not click anything.
+    Matches 'Allow for this task' (preferred), 'Allow once', 'Approve once', 'Allow', 'Approve'
+    paired with Deny/Reject/Decline. NEVER selects 'Always allow' or remember options.
+    Does not click anything.
     """
-    allow_btns: list[tuple[str, Any]] = []
+    global _LAST_INCOMPLETE_APPROVAL_LOG
+    allow_btns: list[tuple[int, str, Any]] = []
     deny_btns: list[tuple[str, Any]] = []
     try:
-        buttons = doc.descendants(control_type="Button")
+        buttons = root.descendants(control_type="Button")
     except Exception:
         return None
 
@@ -1513,22 +1531,26 @@ def _scan_approval_card(doc: Any) -> dict[str, Any] | None:
             if not label:
                 continue
             r = _safe_rect(btn)
-            if r is not None and (r.left < 430 or r.left > 1450):
+            # Only skip the far-left icon rail (left < 100) and top titlebar chrome.
+            if r is not None and r.left < 100:
                 continue
             if _is_allow_once_label(label):
-                allow_btns.append((label, btn))
+                allow_btns.append((_allow_priority(label), label, btn))
             elif _is_deny_label(label):
                 deny_btns.append((label, btn))
         except Exception:
             continue
 
-    if not allow_btns or not deny_btns:
+    if not deny_btns:
         return None
 
-    # Find an allow-once + deny pair sharing a nearby ancestor container (within 4 hops).
-    for allow_label, allow_btn in reversed(allow_btns):
+    # Sort allow buttons so 'Allow for this task' is preferred over generic 'Allow'.
+    allow_btns.sort(key=lambda item: item[0])
+
+    # Find an allow + deny pair sharing a nearby ancestor container (within 6 hops).
+    for _prio, allow_label, allow_btn in allow_btns:
         anc = allow_btn
-        for _ in range(4):
+        for _ in range(6):
             try:
                 anc = anc.parent()
             except Exception:
@@ -1536,9 +1558,10 @@ def _scan_approval_card(doc: Any) -> dict[str, Any] | None:
             if anc is None:
                 break
             try:
+                anc_btns = anc.descendants(control_type="Button")
                 anc_rids = {
                     str(tuple(b.element_info.runtime_id))
-                    for b in anc.descendants(control_type="Button")
+                    for b in anc_btns
                     if b.element_info.runtime_id is not None
                 }
             except Exception:
@@ -1550,6 +1573,13 @@ def _scan_approval_card(doc: Any) -> dict[str, Any] | None:
                     continue
                 if deny_rid in anc_rids:
                     skip = {allow_label.lower(), deny_label.lower()}
+                    for b in anc_btns:
+                        try:
+                            bname = _normalize_ws(b.element_info.name or "").lower()
+                            if bname:
+                                skip.add(bname)
+                        except Exception:
+                            pass
                     card_text = _extract_card_text(anc, skip) or "Approval requested in Muse"
                     return {
                         "text": card_text,
@@ -1560,6 +1590,29 @@ def _scan_approval_card(doc: Any) -> dict[str, Any] | None:
                         "deny_btn": deny_btn,
                         "container": anc,
                     }
+
+    # Throttled diagnostic log when Deny is visible without a matching safe Allow pair.
+    if log_incomplete and (time.monotonic() - _LAST_INCOMPLETE_APPROVAL_LOG) >= 10.0:
+        _LAST_INCOMPLETE_APPROVAL_LOG = time.monotonic()
+        nearby_labels: list[str] = []
+        for _dlabel, dbtn in deny_btns[:2]:
+            anc = dbtn
+            for _ in range(3):
+                try:
+                    anc = anc.parent()
+                    if anc is None:
+                        break
+                    for b in anc.descendants(control_type="Button"):
+                        bn = _normalize_ws(b.element_info.name or "")
+                        if bn and bn not in nearby_labels:
+                            nearby_labels.append(bn)
+                except Exception:
+                    break
+        log(
+            "WARN",
+            f"Candidate Deny button found ({[d[0] for d in deny_btns]}) without safe Allow pair; "
+            f"nearby buttons={nearby_labels[:12]}",
+        )
     return None
 
 
@@ -1669,14 +1722,19 @@ def _wait_for_reply(
     first_candidate_ms = -1.0
     current_group = chat_group
     next_progress_log = started + 10.0
+    next_approval_scan = started
     handled_approval_hashes: set[str] = set()
 
     while time.monotonic() < deadline:
+        do_approval_scan = bool(relay_url and relay_token and job_id and time.monotonic() >= next_approval_scan)
+        if do_approval_scan:
+            next_approval_scan = time.monotonic() + 1.0
+
         def _poll_once() -> tuple[Any | None, list[dict[str, str]], bool, dict[str, Any] | None]:
             grp = current_group if current_group is not None else _find_chat_messages_group(doc)
             msgs = _read_messages(grp) if grp is not None else []
             busy = _is_composer_generating(composer) or _has_active_status_bar(grp)
-            card = _scan_approval_card(doc) if (relay_url and relay_token and job_id) else None
+            card = _scan_approval_card(doc) if do_approval_scan else None
             return grp, msgs, busy, card
 
         try:
