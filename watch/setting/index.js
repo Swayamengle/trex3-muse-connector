@@ -67,7 +67,7 @@ AppSettingsPage({
       View(
         {
           style: {
-            padding: '6px 16px 2px',
+            padding: '6px 16px 4px',
           },
         },
         [
@@ -77,9 +77,20 @@ AppSettingsPage({
                 fontSize: '14px',
                 fontWeight: 'bold',
                 color: '#0f172a',
+                marginBottom: '6px',
               },
             },
-            'Quick Pair (QR code)',
+            'Quick Pair (scan with phone Camera app)',
+          ),
+          Text(
+            {
+              style: {
+                fontSize: '12px',
+                color: '#475569',
+                lineHeight: '18px',
+              },
+            },
+            'Zepp OS settings cannot open the camera directly:\n1. Open your phone Camera app and scan the QR shown in MuseConnector.exe.\n2. Tap the link that opens, then tap Copy Pairing Link.\n3. Paste it below and tap Pair.',
           ),
         ],
       ),
