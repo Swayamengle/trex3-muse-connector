@@ -415,13 +415,25 @@ namespace Trex3MuseConnector
                 Visible = true
             };
             _tray.DoubleClick += delegate { ShowFromTray(); };
+            _tray.MouseClick += delegate(object sender, MouseEventArgs e)
+            {
+                if (e.Button == MouseButtons.Left) ShowFromTray();
+            };
         }
 
-        private void ShowFromTray()
+        public void ShowFromTray()
         {
+            if (InvokeRequired)
+            {
+                try { BeginInvoke((MethodInvoker)ShowFromTray); } catch { }
+                return;
+            }
             Show();
             ShowInTaskbar = true;
             WindowState = FormWindowState.Normal;
+            BringToFront();
+            TopMost = true;
+            TopMost = false;
             Activate();
         }
 
@@ -1237,7 +1249,7 @@ namespace Trex3MuseConnector
             {
                 string exe = Application.ExecutablePath;
                 string cmd = enable
-                    ? "Register-ScheduledTask -TaskName '" + TaskName + "' -Action (New-ScheduledTaskAction -Execute '" + exe.Replace("'", "''") + "' -Argument '--start-minimized') -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME) -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew) -Force"
+                    ? "Register-ScheduledTask -TaskName '" + TaskName + "' -Action (New-ScheduledTaskAction -Execute '" + exe.Replace("'", "''") + "' -Argument '--tray') -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME) -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew) -Force"
                     : "Unregister-ScheduledTask -TaskName '" + TaskName + "' -Confirm:$false -ErrorAction SilentlyContinue";
                 var psi = new ProcessStartInfo
                 {
@@ -1299,19 +1311,61 @@ namespace Trex3MuseConnector
             }
 
             bool startMinimized = false;
-            foreach (string a in args) if (a == "--start-minimized") startMinimized = true;
+            foreach (string a in args)
+            {
+                if (a == "--tray" || a == "--start-minimized") startMinimized = true;
+            }
 
+            const string showEventName = @"Local\Trex3MuseConnectorShowUi";
             bool createdNew;
             using (var mutex = new Mutex(true, @"Local\Trex3MuseConnectorApp", out createdNew))
             {
                 if (!createdNew)
                 {
+                    // Signal existing instance to bring its UI window to the front.
+                    try
+                    {
+                        using (var ev = EventWaitHandle.OpenExisting(showEventName))
+                        {
+                            ev.Set();
+                        }
+                    }
+                    catch { }
                     return 0;
                 }
-                Application.EnableVisualStyles();
-                Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new MainForm(FindRepoRoot(), startMinimized));
-                return 0;
+
+                bool createdEvent;
+                using (var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, showEventName, out createdEvent))
+                {
+                    Application.EnableVisualStyles();
+                    Application.SetCompatibleTextRenderingDefault(false);
+                    var form = new MainForm(FindRepoRoot(), startMinimized);
+                    var stopFlag = false;
+                    var listener = new Thread(delegate()
+                    {
+                        while (!stopFlag)
+                        {
+                            if (showEvent.WaitOne(500) && !stopFlag)
+                            {
+                                form.ShowFromTray();
+                            }
+                        }
+                    })
+                    {
+                        IsBackground = true
+                    };
+                    listener.Start();
+                    try
+                    {
+                        Application.Run(form);
+                    }
+                    finally
+                    {
+                        stopFlag = true;
+                        try { showEvent.Set(); } catch { }
+                    }
+                    return 0;
+                }
             }
         }
     }
