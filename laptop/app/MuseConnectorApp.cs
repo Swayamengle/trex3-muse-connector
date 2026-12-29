@@ -19,6 +19,9 @@ namespace Trex3MuseConnector
         public string protectedToken = "";
         public bool startWithMuse = true;
         public bool autostartWindows = true;
+        public bool closeToTray = true;
+        public bool darkMode = false;
+        public bool showNotifications = true;
     }
 
     internal static class SettingsStore
@@ -320,7 +323,13 @@ namespace Trex3MuseConnector
         private TextBox _txtRelayUrl;
         private TextBox _txtRelayToken;
         private Button _btnShowToken;
+        private CheckBox _chkCloseToTray;
+        private CheckBox _chkSettingsAutostart;
+        private CheckBox _chkSettingsStartWithMuse;
+        private CheckBox _chkDarkMode;
+        private CheckBox _chkNotifications;
         private Label _lblSettingsStatus;
+        private bool _syncingToggles = false;
 
         // Logs tab controls
         private TextBox _txtLogs;
@@ -338,6 +347,7 @@ namespace Trex3MuseConnector
 
             BuildUi();
             BuildTray();
+            ApplyTheme(_settings.darkMode);
             Log("INFO", "MuseConnector " + VersionText + " started (repo=" + _repoRoot + ")");
 
             _watchTimer = new System.Windows.Forms.Timer();
@@ -450,14 +460,105 @@ namespace Trex3MuseConnector
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            if (!_allowExit && e.CloseReason == CloseReason.UserClosing)
+            if (!_allowExit && e.CloseReason == CloseReason.UserClosing && _settings.closeToTray)
             {
                 e.Cancel = true;
                 Hide();
                 ShowInTaskbar = false;
                 return;
             }
+            if (!_allowExit && e.CloseReason == CloseReason.UserClosing)
+            {
+                _allowExit = true;
+                _watchTimer.Stop();
+                _uiTimer.Stop();
+                StopOwnedConnector("app closed");
+                _tray.Visible = false;
+                _tray.Dispose();
+            }
             base.OnFormClosing(e);
+        }
+
+        private void Notify(string title, string message, ToolTipIcon icon)
+        {
+            if (!_settings.showNotifications || _tray == null) return;
+            try
+            {
+                _tray.ShowBalloonTip(3000, title, message, icon);
+            }
+            catch { }
+        }
+
+        private void ApplyTheme(bool dark)
+        {
+            Color bg = dark ? Color.FromArgb(15, 23, 42) : Color.FromArgb(248, 250, 252);
+            Color card = dark ? Color.FromArgb(30, 41, 59) : Color.White;
+            Color fg = dark ? Color.FromArgb(241, 245, 249) : Color.FromArgb(15, 23, 42);
+            Color subFg = dark ? Color.FromArgb(148, 163, 184) : Color.FromArgb(71, 85, 105);
+            Color inputBg = dark ? Color.FromArgb(15, 23, 42) : Color.White;
+            Color btnBg = dark ? Color.FromArgb(51, 65, 85) : SystemColors.Control;
+
+            BackColor = bg;
+            foreach (TabPage tp in _tabs.TabPages)
+            {
+                tp.BackColor = bg;
+                tp.ForeColor = fg;
+                ApplyThemeRecursive(tp, bg, card, fg, subFg, inputBg, btnBg, dark);
+            }
+            // Keep QR area always crisp white for reliable phone camera scanning.
+            if (_picQr != null) _picQr.BackColor = Color.White;
+            if (_txtTestOutput != null)
+            {
+                _txtTestOutput.BackColor = Color.FromArgb(15, 23, 42);
+                _txtTestOutput.ForeColor = Color.FromArgb(226, 232, 240);
+            }
+            if (_txtLogs != null)
+            {
+                _txtLogs.BackColor = Color.FromArgb(15, 23, 42);
+                _txtLogs.ForeColor = Color.FromArgb(226, 232, 240);
+            }
+        }
+
+        private static void ApplyThemeRecursive(Control parent, Color bg, Color card, Color fg, Color subFg, Color inputBg, Color btnBg, bool dark)
+        {
+            foreach (Control c in parent.Controls)
+            {
+                if (c is PictureBox) continue;
+                if (c is Panel || c is GroupBox)
+                {
+                    c.BackColor = card;
+                    c.ForeColor = fg;
+                    ApplyThemeRecursive(c, bg, card, fg, subFg, inputBg, btnBg, dark);
+                }
+                else if (c is TextBox)
+                {
+                    c.BackColor = inputBg;
+                    c.ForeColor = fg;
+                }
+                else if (c is Button)
+                {
+                    var b = (Button)c;
+                    if (b.FlatStyle != FlatStyle.Flat)
+                    {
+                        b.BackColor = btnBg;
+                        b.ForeColor = fg;
+                    }
+                }
+                else if (c is LinkLabel)
+                {
+                    var ll = (LinkLabel)c;
+                    ll.LinkColor = dark ? Color.FromArgb(79, 209, 197) : Color.FromArgb(15, 118, 110);
+                    ll.ActiveLinkColor = Color.FromArgb(20, 184, 166);
+                }
+                else if (c is Label || c is CheckBox)
+                {
+                    c.ForeColor = (c.Font.Size <= 8.6f && !c.Font.Bold) ? subFg : fg;
+                    if (c.Parent is Panel || c.Parent is GroupBox)
+                        c.BackColor = card;
+                    else
+                        c.BackColor = bg;
+                }
+            }
         }
 
         private void BuildUi()
@@ -507,6 +608,8 @@ namespace Trex3MuseConnector
             _tabs.TabPages.Add(BuildQrTab());
             _tabs.TabPages.Add(BuildSettingsTab());
             _tabs.TabPages.Add(BuildLogsTab());
+            _tabs.TabPages.Add(BuildHelpTab());
+            _tabs.TabPages.Add(BuildAboutTab());
             Controls.Add(_tabs);
             header.BringToFront();
             _tabs.BringToFront();
@@ -574,8 +677,12 @@ namespace Trex3MuseConnector
             };
             _chkStartWithMuse.CheckedChanged += delegate
             {
+                if (_syncingToggles) return;
+                _syncingToggles = true;
                 _settings.startWithMuse = _chkStartWithMuse.Checked;
+                if (_chkSettingsStartWithMuse != null) _chkSettingsStartWithMuse.Checked = _chkStartWithMuse.Checked;
                 SettingsStore.Save(_settings, _plainToken);
+                _syncingToggles = false;
             };
             page.Controls.Add(_chkStartWithMuse);
 
@@ -586,7 +693,14 @@ namespace Trex3MuseConnector
                 Location = new Point(440, 102),
                 AutoSize = true
             };
-            _chkAutostart.CheckedChanged += delegate { ToggleAutostart(_chkAutostart.Checked); };
+            _chkAutostart.CheckedChanged += delegate
+            {
+                if (_syncingToggles) return;
+                _syncingToggles = true;
+                ToggleAutostart(_chkAutostart.Checked);
+                if (_chkSettingsAutostart != null) _chkSettingsAutostart.Checked = _chkAutostart.Checked;
+                _syncingToggles = false;
+            };
             page.Controls.Add(_chkAutostart);
 
             // Setup checklist
@@ -811,22 +925,213 @@ namespace Trex3MuseConnector
             {
                 Text = "Settings stored at: " + SettingsStore.SettingsPath,
                 ForeColor = Color.FromArgb(100, 116, 139),
-                Location = new Point(24, 252),
-                Size = new Size(632, 24)
+                Location = new Point(24, 246),
+                Size = new Size(632, 22)
             };
+
+            var grpPrefs = new GroupBox
+            {
+                Text = "App Behavior & Appearance",
+                Location = new Point(24, 278),
+                Size = new Size(632, 118),
+                BackColor = Color.White
+            };
+
+            _chkCloseToTray = new CheckBox
+            {
+                Text = "Close to tray (X button minimizes instead of quitting)",
+                Checked = _settings.closeToTray,
+                Location = new Point(16, 26),
+                AutoSize = true
+            };
+            _chkCloseToTray.CheckedChanged += delegate
+            {
+                _settings.closeToTray = _chkCloseToTray.Checked;
+                SettingsStore.Save(_settings, _plainToken);
+            };
+
+            _chkDarkMode = new CheckBox
+            {
+                Text = "Dark mode (keeps QR code white for camera scanning)",
+                Checked = _settings.darkMode,
+                Location = new Point(16, 54),
+                AutoSize = true
+            };
+            _chkDarkMode.CheckedChanged += delegate
+            {
+                _settings.darkMode = _chkDarkMode.Checked;
+                SettingsStore.Save(_settings, _plainToken);
+                ApplyTheme(_settings.darkMode);
+            };
+
+            _chkNotifications = new CheckBox
+            {
+                Text = "Show tray notifications on connect / error",
+                Checked = _settings.showNotifications,
+                Location = new Point(16, 82),
+                AutoSize = true
+            };
+            _chkNotifications.CheckedChanged += delegate
+            {
+                _settings.showNotifications = _chkNotifications.Checked;
+                SettingsStore.Save(_settings, _plainToken);
+            };
+
+            _chkSettingsStartWithMuse = new CheckBox
+            {
+                Text = "Start connector with Muse",
+                Checked = _settings.startWithMuse,
+                Location = new Point(384, 26),
+                AutoSize = true
+            };
+            _chkSettingsStartWithMuse.CheckedChanged += delegate
+            {
+                if (_syncingToggles) return;
+                _syncingToggles = true;
+                _settings.startWithMuse = _chkSettingsStartWithMuse.Checked;
+                if (_chkStartWithMuse != null) _chkStartWithMuse.Checked = _chkSettingsStartWithMuse.Checked;
+                SettingsStore.Save(_settings, _plainToken);
+                _syncingToggles = false;
+            };
+
+            _chkSettingsAutostart = new CheckBox
+            {
+                Text = "Start with Windows",
+                Checked = IsScheduledTaskInstalled(),
+                Location = new Point(384, 54),
+                AutoSize = true
+            };
+            _chkSettingsAutostart.CheckedChanged += delegate
+            {
+                if (_syncingToggles) return;
+                _syncingToggles = true;
+                ToggleAutostart(_chkSettingsAutostart.Checked);
+                if (_chkAutostart != null) _chkAutostart.Checked = _chkSettingsAutostart.Checked;
+                _syncingToggles = false;
+            };
+
+            grpPrefs.Controls.AddRange(new Control[]
+            {
+                _chkCloseToTray, _chkDarkMode, _chkNotifications, _chkSettingsStartWithMuse, _chkSettingsAutostart
+            });
 
             page.Controls.Add(new Label
             {
-                Text =
-                    "Sharing with another person? Today each relay uses one RELAY_TOKEN.\r\n" +
-                    "A new user should deploy their own free Cloudflare Worker (takes ~2 minutes)\r\n" +
-                    "using docs/CLOUD-DEPLOY.md, paste their URL + token here, and scan the QR.",
+                Text = "Multi-user note: each relay uses one RELAY_TOKEN today. New users should deploy their own free Cloudflare Worker (docs/CLOUD-DEPLOY.md).",
                 ForeColor = Color.FromArgb(71, 85, 105),
-                Location = new Point(24, 296),
-                Size = new Size(632, 68)
+                Location = new Point(24, 408),
+                Size = new Size(632, 34)
             });
 
-            page.Controls.AddRange(new Control[] { btnSave, btnNewToken, _lblSettingsStatus });
+            page.Controls.AddRange(new Control[] { btnSave, btnNewToken, _lblSettingsStatus, grpPrefs });
+            return page;
+        }
+
+        private TabPage BuildHelpTab()
+        {
+            var page = new TabPage("Help") { BackColor = Color.FromArgb(248, 250, 252) };
+
+            var grpSteps = new GroupBox
+            {
+                Text = "How to Set Up & Use",
+                Location = new Point(20, 20),
+                Size = new Size(644, 198),
+                BackColor = Color.White
+            };
+            grpSteps.Controls.Add(new Label
+            {
+                Text =
+                    "1. Install watch app: Enable Developer Mode in Zepp app → scan the Zeus preview QR to install\r\n" +
+                    "    Muse Connector on your Amazfit T-Rex 3.\r\n\r\n" +
+                    "2. Pair your phone: Open 'Pair Phone (QR)' tab → click Generate New QR → scan with your phone\r\n" +
+                    "    Camera app → tap Copy Pairing Link → paste into Zepp app → Muse Connector → Settings → Pair.\r\n\r\n" +
+                    "3. Talk from your watch: Tap Ping to confirm 'Relay OK', then tap Speak (or Type).\r\n\r\n" +
+                    "4. Approvals: When Muse asks permission on your laptop, watch vibrates and shows Approve/Deny.\r\n" +
+                    "    Press top-right SELECT (or tap Approve) to allow once, BACK (or tap Deny) to reject.\r\n" +
+                    "    Voice cannot approve requests.",
+                Location = new Point(16, 26),
+                Size = new Size(612, 162),
+                Font = new Font("Segoe UI", 9.2f)
+            });
+            page.Controls.Add(grpSteps);
+
+            var grpTrouble = new GroupBox
+            {
+                Text = "Troubleshooting Checklist",
+                Location = new Point(20, 232),
+                Size = new Size(644, 148),
+                BackColor = Color.White
+            };
+            grpTrouble.Controls.Add(new Label
+            {
+                Text =
+                    "• Zepp app battery: On your phone, set Zepp battery usage to Unrestricted so background\r\n" +
+                    "  bridging keeps working while the screen is locked.\r\n\r\n" +
+                    "• Bluetooth: Keep Bluetooth ON and watch connected to your phone.\r\n\r\n" +
+                    "• Muse app: Keep the Muse Windows app open on your PC (it may stay minimized in the taskbar).\r\n\r\n" +
+                    "• Logs: Check the Logs tab if a prompt fails or times out.",
+                Location = new Point(16, 26),
+                Size = new Size(612, 112),
+                Font = new Font("Segoe UI", 9.2f)
+            });
+            page.Controls.Add(grpTrouble);
+            return page;
+        }
+
+        private TabPage BuildAboutTab()
+        {
+            var page = new TabPage("About") { BackColor = Color.FromArgb(248, 250, 252) };
+
+            var card = new Panel
+            {
+                Location = new Point(24, 24),
+                Size = new Size(636, 286),
+                BackColor = Color.White,
+                BorderStyle = BorderStyle.FixedSingle
+            };
+
+            card.Controls.Add(new Label
+            {
+                Text = "Muse Connector",
+                Font = new Font("Segoe UI", 18f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(15, 118, 110),
+                Location = new Point(22, 20),
+                AutoSize = true
+            });
+            card.Controls.Add(new Label
+            {
+                Text = "Version " + VersionText + "  •  Free & open personal watch-to-Muse bridge",
+                Font = new Font("Segoe UI", 9.5f),
+                ForeColor = Color.FromArgb(100, 116, 139),
+                Location = new Point(24, 56),
+                AutoSize = true
+            });
+            card.Controls.Add(new Label
+            {
+                Text =
+                    "Created by: Swayam Mengle\r\n\r\n" +
+                    "Supported watch: Amazfit T-Rex 3 (480×480 round, Zepp OS 4.0)\r\n\r\n" +
+                    "Relay: Permanently free Cloudflare Workers + SQLite Durable Object\r\n" +
+                    "            (optional local Node.js relay included in relay/server.js)\r\n\r\n" +
+                    "Note: Zepp OS requires the Watch App + Side Service inside the Zepp phone app.",
+                Font = new Font("Segoe UI", 9.5f),
+                Location = new Point(24, 96),
+                Size = new Size(588, 132)
+            });
+
+            var lnk = new LinkLabel
+            {
+                Text = "https://github.com/Swayamengle/trex3-muse-connector",
+                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                Location = new Point(24, 238),
+                AutoSize = true
+            };
+            lnk.LinkClicked += delegate
+            {
+                try { Process.Start("https://github.com/Swayamengle/trex3-muse-connector"); } catch { }
+            };
+            card.Controls.Add(lnk);
+            page.Controls.Add(card);
             return page;
         }
 
@@ -946,6 +1251,7 @@ namespace Trex3MuseConnector
                     proc.Dispose();
                     _manualStopped = false;
                     Log("INFO", "Started connector pid=" + _ownedConnectorPid + " (" + reason + ")");
+                    Notify("Muse Connector", "Connector started (" + reason + ").", ToolTipIcon.Info);
                 }
             }
         }
@@ -1006,6 +1312,7 @@ namespace Trex3MuseConnector
                 if (museOpen && !_manualStopped)
                 {
                     Log("WARN", "Connector exited unexpectedly while Muse is open; backoff=" + _backoffMs + "ms");
+                    Notify("Muse Connector", "Connector stopped unexpectedly — retrying shortly.", ToolTipIcon.Warning);
                     _nextStartAllowed = DateTime.UtcNow.AddMilliseconds(_backoffMs);
                     _backoffMs = Math.Min(_backoffMs * 2, MaxBackoffMs);
                 }
@@ -1306,7 +1613,15 @@ namespace Trex3MuseConnector
                 string root = FindRepoRoot();
                 string tok, note;
                 var s = SettingsStore.LoadOrMigrate(root, out tok, out note);
-                Console.WriteLine("SMOKE OK repo=" + root + " hasUrl=" + !string.IsNullOrEmpty(s.relayUrl) + " tokenLen=" + tok.Length);
+                Console.WriteLine(
+                    "SMOKE OK repo=" + root +
+                    " hasUrl=" + !string.IsNullOrEmpty(s.relayUrl) +
+                    " tokenLen=" + tok.Length +
+                    " closeToTray=" + s.closeToTray +
+                    " darkMode=" + s.darkMode +
+                    " notifications=" + s.showNotifications +
+                    " startWithMuse=" + s.startWithMuse
+                );
                 return 0;
             }
 
