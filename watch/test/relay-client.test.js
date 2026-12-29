@@ -293,6 +293,46 @@ test('returns exact missing-settings message and handles timeout, auth, HTTP, an
   }
 });
 
+test('claimPairing parses full link and short code and claims once against real relay/server.js', async () => {
+  const { constants, relayClient } = await loadWatchModules();
+  const token = crypto.randomBytes(16).toString('hex');
+  const relay = await startRelay(token);
+
+  try {
+    const createRes = await fetch(`${relay.baseUrl}/pair/create`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(createRes.status, 201);
+    const created = await createRes.json();
+
+    const parsedFull = relayClient.parsePairInput(created.pairUrl);
+    assert.equal(parsedFull.ok, true);
+    assert.equal(parsedFull.relayUrl, relay.baseUrl);
+    assert.equal(parsedFull.code, created.code);
+
+    const parsedShort = relayClient.parsePairInput(created.code, `${relay.baseUrl}/`);
+    assert.equal(parsedShort.ok, true);
+    assert.equal(parsedShort.relayUrl, relay.baseUrl);
+
+    const client = relayClient.createRelayClient({
+      fetchFn: makeZeppStyleFetch(),
+      settingsLib: makeSettings(),
+    });
+    const claimed = await client.claimPairing(created.pairUrl);
+    assert.equal(claimed.ok, true);
+    assert.equal(claimed.relayUrl, relay.baseUrl);
+    assert.equal(claimed.token, token);
+
+    // Second claim must fail (one-time code).
+    const dup = await client.claimPairing(created.pairUrl);
+    assert.equal(dup.ok, false);
+    assert.match(dup.error, /410/);
+  } finally {
+    await relay.close();
+  }
+});
+
 test('app.json matches Muse Connector T-Rex 3 v3 spec and all referenced files exist', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(WATCH_DIR, 'app.json'), 'utf8'));
   assert.equal(manifest.configVersion, 'v3');

@@ -41,6 +41,33 @@ export function getAdaptivePollDelayMs(elapsedMs) {
   return TIMING.POLL_SLOW_MS
 }
 
+export function parsePairInput(rawInput, fallbackRelayUrl = '') {
+  const trimmed = typeof rawInput === 'string' ? rawInput.trim() : ''
+  if (!trimmed) {
+    return { ok: false, error: 'Paste pairing link or code first' }
+  }
+
+  // Full link form: https://relay.example.com/pair?code=XXXX-XXXX
+  const linkMatch = /^(https?:\/\/[^/?#@\s]+)(\/[^?#\s]*)?\?(?:.*&)?code=([A-Za-z0-9-]+)(?:&.*)?$/i.exec(trimmed)
+  if (linkMatch) {
+    const urlCheck = normalizeRelayUrl(`${linkMatch[1]}${linkMatch[2] || ''}`.replace(/\/pair$/i, ''))
+    if (!urlCheck.ok) return urlCheck
+    const code = linkMatch[3].trim().toUpperCase()
+    return { ok: true, relayUrl: urlCheck.url, code }
+  }
+
+  // Short code form: XXXX-XXXX (uses existing relayUrl setting)
+  const cleanCode = trimmed.toUpperCase().replace(/[^A-Z0-9-]/g, '')
+  if (!cleanCode) {
+    return { ok: false, error: 'Invalid pairing code' }
+  }
+  const urlCheck = normalizeRelayUrl(fallbackRelayUrl)
+  if (!urlCheck.ok) {
+    return { ok: false, error: 'Paste full pairing link (https://.../pair?code=...) or set Relay URL first' }
+  }
+  return { ok: true, relayUrl: urlCheck.url, code: cleanCode }
+}
+
 export function readRelayConfig(settingsLib) {
   const rawUrl = settingsLib && typeof settingsLib.getItem === 'function'
     ? settingsLib.getItem(SETTINGS_KEYS.RELAY_URL)
@@ -339,9 +366,44 @@ export function createRelayClient({
     }
   }
 
+  async function claimPairing(rawInput) {
+    const cfg = readRelayConfig(settingsLib)
+    const parsed = parsePairInput(rawInput, cfg.relayUrl)
+    if (!parsed.ok) {
+      return { ok: false, error: parsed.error }
+    }
+
+    const res = await doFetch({
+      url: `${parsed.relayUrl}/pair/claim`,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ code: parsed.code }),
+    })
+    if (res.fetchError) {
+      return { ok: false, error: res.fetchError }
+    }
+    if (res.status < 200 || res.status >= 300) {
+      return { ok: false, error: getHttpError(res.status, res.data) }
+    }
+    const relayUrl = res.data && typeof res.data.relayUrl === 'string' ? res.data.relayUrl.trim() : parsed.relayUrl
+    const token = res.data && typeof res.data.token === 'string' ? res.data.token.trim() : ''
+    if (!token) {
+      return { ok: false, error: 'Pairing response missing token' }
+    }
+    const normalized = normalizeRelayUrl(relayUrl)
+    if (!normalized.ok) {
+      return { ok: false, error: normalized.error }
+    }
+    return { ok: true, relayUrl: normalized.url, token }
+  }
+
   return {
     ping,
     askPrompt,
     sendDecision,
+    claimPairing,
   }
 }

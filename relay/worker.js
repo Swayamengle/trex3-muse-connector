@@ -13,6 +13,69 @@
 const MAX_BODY_BYTES = 64 * 1024;
 const JOB_TTL_MS = 10 * 60 * 1000;
 const MAX_LONG_POLL_SECONDS = 25;
+const PAIR_TTL_MS = 5 * 60 * 1000;
+const PAIR_CREATE_LIMIT = 10;
+const PAIR_CLAIM_LIMIT = 20;
+const PAIR_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function normalizePairCode(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+function generatePairCode() {
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  let out = '';
+  for (let i = 0; i < 8; i += 1) {
+    out += PAIR_ALPHABET[bytes[i] % PAIR_ALPHABET.length];
+  }
+  return `${out.slice(0, 4)}-${out.slice(4)}`;
+}
+
+function renderPairPage(code) {
+  const safeCode = code.replace(/[^A-Z0-9-]/g, '');
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Muse Connector Pairing</title>
+<style>
+  body{font-family:-apple-system,Segoe UI,Roboto,sans-serif;background:#0f172a;color:#f8fafc;margin:0;padding:24px;display:flex;justify-content:center}
+  .card{max-width:420px;width:100%;background:#1e293b;border-radius:16px;padding:24px;box-shadow:0 10px 30px rgba(0,0,0,.4)}
+  h1{margin:0 0 6px;font-size:22px;color:#4fd1c5}
+  .sub{margin:0 0 20px;color:#94a3b8;font-size:14px}
+  .code{font-family:ui-monospace,Consolas,monospace;font-size:32px;letter-spacing:3px;text-align:center;background:#0f172a;border:1px solid #334155;border-radius:12px;padding:16px;margin-bottom:14px;color:#ffffff;user-select:all}
+  button{width:100%;padding:14px;border:0;border-radius:10px;background:#0f766e;color:#fff;font-size:16px;font-weight:600;cursor:pointer}
+  button:active{background:#14b8a6}
+  ol{margin:20px 0 12px;padding-left:20px;line-height:1.6;color:#cbd5e1;font-size:14px}
+  .note{font-size:12px;color:#94a3b8;border-top:1px solid #334155;padding-top:12px;margin-top:12px}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Muse Connector</h1>
+  <p class="sub">Pair your Amazfit T-Rex 3 watch with your laptop.</p>
+  <div class="code" id="c">${safeCode || 'NO CODE'}</div>
+  <button id="b" type="button">Copy Pairing Link</button>
+  <ol>
+    <li>Open the <strong>Zepp</strong> app on your phone &rarr; <strong>Muse Connector &rarr; Settings</strong>.</li>
+    <li>Paste into <strong>Pairing Code</strong> and tap <strong>Pair</strong>.</li>
+    <li>Tap <strong>Ping</strong> on your watch to verify.</li>
+  </ol>
+  <p class="note">One-time code (expires in 5 minutes). Mobile browsers cannot write directly into Zepp app settings, so one quick paste is needed.</p>
+</div>
+<script>
+document.getElementById('b').onclick = async function(){
+  const txt = location.href;
+  try { await navigator.clipboard.writeText(txt); this.textContent = 'Copied!'; }
+  catch { this.textContent = 'Long-press code above to copy'; }
+};
+</script>
+</body>
+</html>`;
+}
 
 function jsonResponse(payload, status = 200) {
   return new Response(JSON.stringify(payload), {
@@ -97,16 +160,38 @@ export class RelayStore {
     this.ctx = ctx;
     this.env = env;
     this.jobs = new Map();
+    this.pairCodes = new Map();
+    this.rateBuckets = new Map();
     this.waiters = [];
     this.loaded = false;
   }
 
+  checkRateLimit(bucket, limit, windowMs = PAIR_TTL_MS) {
+    const now = Date.now();
+    const list = (this.rateBuckets.get(bucket) || []).filter((ts) => now - ts < windowMs);
+    if (list.length >= limit) {
+      this.rateBuckets.set(bucket, list);
+      return false;
+    }
+    list.push(now);
+    this.rateBuckets.set(bucket, list);
+    return true;
+  }
+
   async ensureLoaded() {
     if (this.loaded) return;
-    const saved = await this.ctx.storage.get('jobs');
-    if (saved && typeof saved === 'object') {
-      for (const [id, job] of Object.entries(saved)) {
+    const [savedJobs, savedPairs] = await Promise.all([
+      this.ctx.storage.get('jobs'),
+      this.ctx.storage.get('pairCodes'),
+    ]);
+    if (savedJobs && typeof savedJobs === 'object') {
+      for (const [id, job] of Object.entries(savedJobs)) {
         this.jobs.set(id, job);
+      }
+    }
+    if (savedPairs && typeof savedPairs === 'object') {
+      for (const [key, entry] of Object.entries(savedPairs)) {
+        this.pairCodes.set(key, entry);
       }
     }
     this.loaded = true;
@@ -114,7 +199,10 @@ export class RelayStore {
   }
 
   async persist() {
-    await this.ctx.storage.put('jobs', Object.fromEntries(this.jobs));
+    await this.ctx.storage.put({
+      jobs: Object.fromEntries(this.jobs),
+      pairCodes: Object.fromEntries(this.pairCodes),
+    });
   }
 
   async pruneExpired() {
@@ -123,6 +211,12 @@ export class RelayStore {
     for (const [id, job] of this.jobs) {
       if (now - job.createdAt >= JOB_TTL_MS) {
         this.jobs.delete(id);
+        changed = true;
+      }
+    }
+    for (const [key, entry] of this.pairCodes) {
+      if (now >= entry.expiresAt) {
+        this.pairCodes.delete(key);
         changed = true;
       }
     }
@@ -157,6 +251,56 @@ export class RelayStore {
     const url = new URL(request.url);
     const { pathname } = url;
     const method = request.method || 'GET';
+
+    if (method === 'POST' && pathname === '/pair/create') {
+      if (!this.checkRateLimit('pair_create', PAIR_CREATE_LIMIT)) {
+        return jsonResponse({ error: 'Too many pairing codes created. Wait a few minutes.' }, 429);
+      }
+      const code = generatePairCode();
+      const key = normalizePairCode(code);
+      const relayUrl = url.origin;
+      const expiresAt = Date.now() + PAIR_TTL_MS;
+      this.pairCodes.set(key, {
+        code,
+        relayUrl,
+        token: this.env.RELAY_TOKEN,
+        expiresAt,
+        used: false,
+      });
+      await this.persist();
+      return jsonResponse({
+        code,
+        expiresAt,
+        pairUrl: `${relayUrl}/pair?code=${encodeURIComponent(code)}`,
+      }, 201);
+    }
+
+    if (method === 'POST' && pathname === '/pair/claim') {
+      if (!this.checkRateLimit('pair_claim', PAIR_CLAIM_LIMIT)) {
+        return jsonResponse({ error: 'Too many pairing attempts. Try again shortly.' }, 429);
+      }
+      const parsed = await readJsonBody(request);
+      if (parsed.error) return parsed.error;
+      const key = normalizePairCode(parsed.data.code);
+      if (!key) {
+        return jsonResponse({ error: 'Field "code" is required' }, 400);
+      }
+      const entry = this.pairCodes.get(key);
+      if (!entry) {
+        return jsonResponse({ error: 'Pairing code not found or expired' }, 404);
+      }
+      if (Date.now() >= entry.expiresAt) {
+        this.pairCodes.delete(key);
+        await this.persist();
+        return jsonResponse({ error: 'Pairing code expired' }, 410);
+      }
+      if (entry.used) {
+        return jsonResponse({ error: 'Pairing code already used' }, 410);
+      }
+      entry.used = true;
+      await this.persist();
+      return jsonResponse({ relayUrl: entry.relayUrl, token: entry.token }, 200);
+    }
 
     if (method === 'POST' && pathname === '/prompt') {
       const parsed = await readJsonBody(request);
@@ -325,6 +469,25 @@ export default {
     const url = new URL(request.url);
     if (request.method === 'GET' && url.pathname === '/health') {
       return jsonResponse({ ok: true }, 200);
+    }
+
+    if (request.method === 'GET' && url.pathname === '/pair') {
+      const rawCode = url.searchParams.get('code') || '';
+      const norm = normalizePairCode(rawCode);
+      const formatted = norm.length === 8 ? `${norm.slice(0, 4)}-${norm.slice(4)}` : rawCode.trim().toUpperCase().slice(0, 12);
+      return new Response(renderPairPage(formatted), {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+
+    if (request.method === 'POST' && url.pathname === '/pair/claim') {
+      const id = env.RELAY_STORE.idFromName('default');
+      const stub = env.RELAY_STORE.get(id);
+      return stub.fetch(request);
     }
 
     if (!(await isAuthorized(request, env.RELAY_TOKEN))) {

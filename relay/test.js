@@ -233,6 +233,43 @@ async function run() {
     assert.equal(tooBigRes.status, 413);
     assert.ok((await tooBigRes.json()).error);
 
+    // 12. QR pairing flow: /pair/create (auth) -> /pair (HTML) -> /pair/claim (one-time)
+    const unauthPairRes = await fetch(`${baseUrl}/pair/create`, { method: 'POST' });
+    assert.equal(unauthPairRes.status, 401);
+
+    const createPairRes = await fetch(`${baseUrl}/pair/create`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(createPairRes.status, 201);
+    const createdPair = await createPairRes.json();
+    assert.match(createdPair.code, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
+    assert.ok(createdPair.pairUrl.includes('/pair?code='));
+
+    const pairPageRes = await fetch(`${baseUrl}/pair?code=${encodeURIComponent(createdPair.code)}`);
+    assert.equal(pairPageRes.status, 200);
+    const pairHtml = await pairPageRes.text();
+    assert.ok(pairHtml.includes(createdPair.code));
+    assert.ok(!pairHtml.includes(token), 'Pair HTML page must never expose bearer token');
+
+    const claimRes = await fetch(`${baseUrl}/pair/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: createdPair.code.toLowerCase().replace('-', ' ') }),
+    });
+    assert.equal(claimRes.status, 200);
+    const claimed = await claimRes.json();
+    assert.equal(claimed.token, token);
+    assert.equal(claimed.relayUrl, baseUrl);
+
+    // Second claim must fail (one-time code).
+    const dupClaimRes = await fetch(`${baseUrl}/pair/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: createdPair.code }),
+    });
+    assert.equal(dupClaimRes.status, 410);
+
     console.log('relay test passed');
   } finally {
     await new Promise((resolve) => server.close(resolve));

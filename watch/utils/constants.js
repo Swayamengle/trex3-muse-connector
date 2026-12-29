@@ -1,6 +1,9 @@
 export const SETTINGS_KEYS = {
   RELAY_URL: 'relayUrl',
   RELAY_TOKEN: 'relayToken',
+  PAIR_CODE: 'pairCode',
+  PAIR_REQUEST: 'pairRequest',
+  PAIR_STATUS: 'pairStatus',
 }
 
 export const METHODS = {

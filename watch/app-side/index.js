@@ -34,9 +34,36 @@ AppSideService(
       return this.state.client
     },
 
-    onSettingsChange({ key }) {
+    async onSettingsChange({ key, newValue }) {
       // Never log setting values because relayToken is a secret.
       this.log('setting updated:', key === null ? 'all' : key)
+      if (key !== 'pairRequest' || !newValue) {
+        return
+      }
+
+      let rawInput = ''
+      try {
+        const parsed = typeof newValue === 'string' ? JSON.parse(newValue) : newValue
+        rawInput = parsed && typeof parsed.input === 'string' ? parsed.input : ''
+      } catch {
+        rawInput = typeof newValue === 'string' ? newValue : ''
+      }
+      if (!rawInput.trim()) {
+        return
+      }
+
+      this.settings.setItem('pairStatus', 'Pairing...')
+      const result = await this.getClient().claimPairing(rawInput)
+      if (result && result.ok) {
+        this.settings.setItem('relayUrl', result.relayUrl)
+        this.settings.setItem('relayToken', result.token)
+        this.settings.setItem('pairCode', '')
+        this.settings.setItem('pairRequest', '')
+        this.settings.setItem('pairStatus', 'Paired! Tap Ping on your watch.')
+      } else {
+        this.settings.setItem('pairRequest', '')
+        this.settings.setItem('pairStatus', `Pair failed: ${result && result.error ? result.error : 'unknown error'}`)
+      }
     },
 
     async onRequest(req, res) {

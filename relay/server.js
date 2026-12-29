@@ -9,6 +9,69 @@ const MAX_BODY_BYTES = 64 * 1024;
 const JOB_TTL_MS = 10 * 60 * 1000;
 const CLEANUP_INTERVAL_MS = 60 * 1000;
 const MAX_LONG_POLL_SECONDS = 25;
+const PAIR_TTL_MS = 5 * 60 * 1000;
+const PAIR_CREATE_LIMIT = 10;
+const PAIR_CLAIM_LIMIT = 20;
+const PAIR_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function normalizePairCode(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+function generatePairCode() {
+  const bytes = crypto.randomBytes(8);
+  let out = '';
+  for (let i = 0; i < 8; i += 1) {
+    out += PAIR_ALPHABET[bytes[i] % PAIR_ALPHABET.length];
+  }
+  return `${out.slice(0, 4)}-${out.slice(4)}`;
+}
+
+function renderPairPage(code) {
+  const safeCode = code.replace(/[^A-Z0-9-]/g, '');
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Muse Connector Pairing</title>
+<style>
+  body{font-family:-apple-system,Segoe UI,Roboto,sans-serif;background:#0f172a;color:#f8fafc;margin:0;padding:24px;display:flex;justify-content:center}
+  .card{max-width:420px;width:100%;background:#1e293b;border-radius:16px;padding:24px;box-shadow:0 10px 30px rgba(0,0,0,.4)}
+  h1{margin:0 0 6px;font-size:22px;color:#4fd1c5}
+  .sub{margin:0 0 20px;color:#94a3b8;font-size:14px}
+  .code{font-family:ui-monospace,Consolas,monospace;font-size:32px;letter-spacing:3px;text-align:center;background:#0f172a;border:1px solid #334155;border-radius:12px;padding:16px;margin-bottom:14px;color:#ffffff;user-select:all}
+  button{width:100%;padding:14px;border:0;border-radius:10px;background:#0f766e;color:#fff;font-size:16px;font-weight:600;cursor:pointer}
+  button:active{background:#14b8a6}
+  ol{margin:20px 0 12px;padding-left:20px;line-height:1.6;color:#cbd5e1;font-size:14px}
+  .note{font-size:12px;color:#94a3b8;border-top:1px solid #334155;padding-top:12px;margin-top:12px}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Muse Connector</h1>
+  <p class="sub">Pair your Amazfit T-Rex 3 watch with your laptop.</p>
+  <div class="code" id="c">${safeCode || 'NO CODE'}</div>
+  <button id="b" type="button">Copy Pairing Link</button>
+  <ol>
+    <li>Open the <strong>Zepp</strong> app on your phone &rarr; <strong>Muse Connector &rarr; Settings</strong>.</li>
+    <li>Paste into <strong>Pairing Code</strong> and tap <strong>Pair</strong>.</li>
+    <li>Tap <strong>Ping</strong> on your watch to verify.</li>
+  </ol>
+  <p class="note">One-time code (expires in 5 minutes). Mobile browsers cannot write directly into Zepp app settings, so one quick paste is needed.</p>
+</div>
+<script>
+document.getElementById('b').onclick = async function(){
+  const txt = location.href;
+  try { await navigator.clipboard.writeText(txt); this.textContent = 'Copied!'; }
+  catch { this.textContent = 'Long-press code above to copy'; }
+};
+</script>
+</body>
+</html>`;
+  return html;
+}
 
 function sha256(value) {
   return crypto.createHash('sha256').update(value, 'utf8').digest();
@@ -118,11 +181,30 @@ function createRelayServer(options = {}) {
   const expectedDigest = sha256(token);
   const jobs = new Map();
   const waiters = new Set();
+  const pairCodes = new Map();
+  const rateBuckets = new Map();
+
+  function checkRateLimit(bucket, limit, windowMs = PAIR_TTL_MS) {
+    const now = Date.now();
+    const list = (rateBuckets.get(bucket) || []).filter((ts) => now - ts < windowMs);
+    if (list.length >= limit) {
+      rateBuckets.set(bucket, list);
+      return false;
+    }
+    list.push(now);
+    rateBuckets.set(bucket, list);
+    return true;
+  }
 
   function pruneExpired(now = Date.now()) {
     for (const [id, job] of jobs) {
       if (now - job.createdAt >= jobTtlMs) {
         jobs.delete(id);
+      }
+    }
+    for (const [key, entry] of pairCodes) {
+      if (now >= entry.expiresAt) {
+        pairCodes.delete(key);
       }
     }
   }
@@ -170,8 +252,78 @@ function createRelayServer(options = {}) {
         return;
       }
 
+      if (method === 'GET' && pathname === '/pair') {
+        const rawCode = url.searchParams.get('code') || '';
+        const norm = normalizePairCode(rawCode);
+        const formatted = norm.length === 8 ? `${norm.slice(0, 4)}-${norm.slice(4)}` : rawCode.trim().toUpperCase().slice(0, 12);
+        const html = renderPairPage(formatted);
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': Buffer.byteLength(html, 'utf8'),
+          'Cache-Control': 'no-store',
+        });
+        res.end(html);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/pair/claim') {
+        if (!checkRateLimit('pair_claim', PAIR_CLAIM_LIMIT)) {
+          sendJson(res, 429, { error: 'Too many pairing attempts. Try again shortly.' });
+          return;
+        }
+        const body = await readJsonBody(req, maxBodyBytes);
+        const key = normalizePairCode(body.code);
+        if (!key) {
+          sendJson(res, 400, { error: 'Field "code" is required' });
+          return;
+        }
+        const entry = pairCodes.get(key);
+        if (!entry) {
+          sendJson(res, 404, { error: 'Pairing code not found or expired' });
+          return;
+        }
+        if (Date.now() >= entry.expiresAt) {
+          pairCodes.delete(key);
+          sendJson(res, 410, { error: 'Pairing code expired' });
+          return;
+        }
+        if (entry.used) {
+          sendJson(res, 410, { error: 'Pairing code already used' });
+          return;
+        }
+        entry.used = true;
+        sendJson(res, 200, { relayUrl: entry.relayUrl, token: entry.token });
+        return;
+      }
+
       if (!isTokenValid(req.headers.authorization, expectedDigest)) {
         sendJson(res, 401, { error: 'Unauthorized' });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/pair/create') {
+        if (!checkRateLimit('pair_create', PAIR_CREATE_LIMIT)) {
+          sendJson(res, 429, { error: 'Too many pairing codes created. Wait a few minutes.' });
+          return;
+        }
+        const code = generatePairCode();
+        const key = normalizePairCode(code);
+        const proto = (req.headers['x-forwarded-proto'] || 'http').toString().split(',')[0].trim();
+        const host = (req.headers.host || 'localhost').toString().trim();
+        const relayUrl = `${proto}://${host}`;
+        const expiresAt = Date.now() + PAIR_TTL_MS;
+        pairCodes.set(key, {
+          code,
+          relayUrl,
+          token,
+          expiresAt,
+          used: false,
+        });
+        sendJson(res, 201, {
+          code,
+          expiresAt,
+          pairUrl: `${relayUrl}/pair?code=${encodeURIComponent(code)}`,
+        });
         return;
       }
 
