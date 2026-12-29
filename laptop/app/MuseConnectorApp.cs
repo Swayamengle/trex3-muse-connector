@@ -404,6 +404,7 @@ namespace Trex3MuseConnector
         private int _backoffMs = BaseBackoffMs;
         private DateTime _nextStartAllowed = DateTime.MinValue;
         private bool _manualStopped = false;
+        private bool _startHiddenPending = false;
         private bool _allowExit = false;
         private bool _relayReachable = false;
         private string _relayStatusText = "Checking...";
@@ -485,10 +486,20 @@ namespace Trex3MuseConnector
 
             if (startMinimized)
             {
-                WindowState = FormWindowState.Minimized;
-                ShowInTaskbar = false;
-                Load += delegate { Hide(); };
+                _startHiddenPending = true;
             }
+        }
+
+        protected override void SetVisibleCore(bool value)
+        {
+            if (_startHiddenPending)
+            {
+                _startHiddenPending = false;
+                if (!IsHandleCreated) CreateHandle();
+                base.SetVisibleCore(false);
+                return;
+            }
+            base.SetVisibleCore(value);
         }
 
         private void Log(string level, string msg)
@@ -531,8 +542,8 @@ namespace Trex3MuseConnector
         private void BuildTray()
         {
             var menu = new ContextMenuStrip();
-            menu.Items.Add("Open Muse Connector", null, delegate { ShowFromTray(); });
-            menu.Items.Add("Pair Phone (QR)", null, delegate { ShowFromTray(); _tabs.SelectedIndex = 1; });
+            menu.Items.Add("Open Muse Connector", null, delegate { ShowFromTray("tray menu"); });
+            menu.Items.Add("Pair Phone (QR)", null, delegate { ShowFromTray("tray menu QR"); _tabs.SelectedIndex = 1; });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Exit", null, delegate { ExitApp(); });
 
@@ -543,26 +554,28 @@ namespace Trex3MuseConnector
                 ContextMenuStrip = menu,
                 Visible = true
             };
-            _tray.DoubleClick += delegate { ShowFromTray(); };
+            _tray.DoubleClick += delegate { ShowFromTray("tray double-click"); };
             _tray.MouseClick += delegate(object sender, MouseEventArgs e)
             {
-                if (e.Button == MouseButtons.Left) ShowFromTray();
+                if (e.Button == MouseButtons.Left) ShowFromTray("tray left-click");
             };
         }
 
-        public void ShowFromTray()
+        public void ShowFromTray(string reason = "signal")
         {
             if (InvokeRequired)
             {
-                try { BeginInvoke((MethodInvoker)ShowFromTray); } catch { }
+                try { BeginInvoke((MethodInvoker)delegate { ShowFromTray(reason); }); } catch { }
                 return;
             }
+            _startHiddenPending = false;
+            Log("INFO", "ShowFromTray (" + reason + ")");
             Show();
-            ShowInTaskbar = true;
-            WindowState = FormWindowState.Normal;
+            if (WindowState == FormWindowState.Minimized)
+            {
+                WindowState = FormWindowState.Normal;
+            }
             BringToFront();
-            TopMost = true;
-            TopMost = false;
             Activate();
         }
 
@@ -577,13 +590,35 @@ namespace Trex3MuseConnector
             Close();
         }
 
+        private const int WM_CLOSE = 0x0010;
+        private const int WM_SYSCOMMAND = 0x0112;
+        private const int SC_CLOSE = 0xF060;
+
+        protected override void WndProc(ref Message m)
+        {
+            if (!_allowExit && _settings != null && _settings.closeToTray)
+            {
+                if (m.Msg == WM_CLOSE || (m.Msg == WM_SYSCOMMAND && (m.WParam.ToInt32() & 0xFFF0) == SC_CLOSE))
+                {
+                    Log("INFO", "Hide to tray (WndProc msg=0x" + m.Msg.ToString("X") + ")");
+                    Hide();
+                    return;
+                }
+            }
+            base.WndProc(ref m);
+        }
+
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            Log("INFO", "OnFormClosing (allowExit=" + _allowExit + ", closeToTray=" + (_settings != null && _settings.closeToTray) + ", reason=" + e.CloseReason + ")");
             if (!_allowExit && e.CloseReason == CloseReason.UserClosing && _settings.closeToTray)
             {
                 e.Cancel = true;
+                Log("INFO", "Hide to tray (OnFormClosing)");
+                // Do NOT toggle ShowInTaskbar here: changing it calls RecreateHandle()
+                // which can re-show a hidden WinForms window. Hide() already removes
+                // the taskbar button cleanly.
                 Hide();
-                ShowInTaskbar = false;
                 return;
             }
             if (!_allowExit && e.CloseReason == CloseReason.UserClosing)
@@ -596,6 +631,12 @@ namespace Trex3MuseConnector
                 _tray.Dispose();
             }
             base.OnFormClosing(e);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            Log("INFO", "OnFormClosed (reason=" + e.CloseReason + ")");
+            base.OnFormClosed(e);
         }
 
         private void Notify(string title, string message, ToolTipIcon icon)
@@ -766,21 +807,27 @@ namespace Trex3MuseConnector
             BackColor = Color.FromArgb(248, 250, 252);
             Icon = CreateAppIcon();
 
-            // Header bar
+            // Header bar (auto-sized so title + subtitle never clip at any DPI)
             var header = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 68,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 BackColor = Color.FromArgb(15, 23, 42),
-                Padding = new Padding(20, 10, 20, 10)
+                Padding = new Padding(20, 12, 20, 14)
             };
             var hdrLayout = new TableLayoutPanel
             {
-                Dock = DockStyle.Fill,
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 ColumnCount = 1,
                 RowCount = 2,
-                BackColor = Color.Transparent
+                BackColor = Color.Transparent,
+                Margin = new Padding(0),
+                Padding = new Padding(0)
             };
+            hdrLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             hdrLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             hdrLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             hdrLayout.Controls.Add(new Label
@@ -789,7 +836,7 @@ namespace Trex3MuseConnector
                 ForeColor = Color.FromArgb(79, 209, 197),
                 Font = new Font("Segoe UI", 15.5f, FontStyle.Bold),
                 AutoSize = true,
-                Margin = new Padding(0)
+                Margin = new Padding(0, 0, 0, 2)
             }, 0, 0);
             hdrLayout.Controls.Add(new Label
             {
@@ -2198,6 +2245,14 @@ namespace Trex3MuseConnector
                     Application.EnableVisualStyles();
                     Application.SetCompatibleTextRenderingDefault(false);
                     var form = new MainForm(FindRepoRoot(), startMinimized);
+                    Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs te)
+                    {
+                        try { File.AppendAllText(Path.Combine(FindRepoRoot(), "laptop", "app.log"), "[UNHANDLED UI] " + te.Exception + Environment.NewLine); } catch { }
+                    };
+                    AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs ue)
+                    {
+                        try { File.AppendAllText(Path.Combine(FindRepoRoot(), "laptop", "app.log"), "[UNHANDLED] " + ue.ExceptionObject + Environment.NewLine); } catch { }
+                    };
                     var stopFlag = false;
                     var listener = new Thread(delegate()
                     {
@@ -2205,7 +2260,7 @@ namespace Trex3MuseConnector
                         {
                             if (showEvent.WaitOne(500) && !stopFlag)
                             {
-                                form.ShowFromTray();
+                                form.ShowFromTray("second-instance signal");
                             }
                         }
                     })
