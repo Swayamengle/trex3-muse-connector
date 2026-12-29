@@ -5,6 +5,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -265,6 +266,118 @@ namespace Trex3MuseConnector
                 return false;
             }
         }
+
+        public static bool GetPairStatus(string relayUrl, string token, string code, out bool phoneConfirmed, out bool exeApproved, out bool used, out long expiresAt, out string error)
+        {
+            phoneConfirmed = false;
+            exeApproved = false;
+            used = false;
+            expiresAt = 0;
+            error = "";
+            if (string.IsNullOrEmpty(relayUrl) || string.IsNullOrEmpty(token) || string.IsNullOrEmpty(code))
+            {
+                error = "Missing relay config or code.";
+                return false;
+            }
+            try
+            {
+                string url = relayUrl.TrimEnd('/') + "/pair/status?code=" + Uri.EscapeDataString(code);
+                var req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "GET";
+                req.Timeout = 8000;
+                req.UserAgent = UserAgent;
+                req.Accept = "application/json";
+                req.Headers["Authorization"] = "Bearer " + token;
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    var map = Json.Deserialize<Dictionary<string, object>>(sr.ReadToEnd());
+                    if (map != null)
+                    {
+                        phoneConfirmed = map.ContainsKey("phoneConfirmed") && Convert.ToBoolean(map["phoneConfirmed"]);
+                        exeApproved = map.ContainsKey("exeApproved") && Convert.ToBoolean(map["exeApproved"]);
+                        used = map.ContainsKey("used") && Convert.ToBoolean(map["used"]);
+                        expiresAt = map.ContainsKey("expiresAt") ? Convert.ToInt64(map["expiresAt"]) : 0;
+                    }
+                    return true;
+                }
+            }
+            catch (WebException wex)
+            {
+                string detail = wex.Message;
+                if (wex.Response != null)
+                {
+                    try
+                    {
+                        using (var sr = new StreamReader(wex.Response.GetResponseStream(), Encoding.UTF8))
+                        {
+                            detail = "HTTP " + (int)((HttpWebResponse)wex.Response).StatusCode + ": " + sr.ReadToEnd();
+                        }
+                    }
+                    catch { }
+                }
+                error = detail;
+                return false;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        public static bool ApprovePairCode(string relayUrl, string token, string code, out string error)
+        {
+            error = "";
+            if (string.IsNullOrEmpty(relayUrl) || string.IsNullOrEmpty(token) || string.IsNullOrEmpty(code))
+            {
+                error = "Missing relay config or code.";
+                return false;
+            }
+            try
+            {
+                string payload = Json.Serialize(new Dictionary<string, string> { { "code", code } });
+                byte[] bytes = Encoding.UTF8.GetBytes(payload);
+                var req = (HttpWebRequest)WebRequest.Create(relayUrl.TrimEnd('/') + "/pair/approve");
+                req.Method = "POST";
+                req.Timeout = 10000;
+                req.UserAgent = UserAgent;
+                req.Accept = "application/json";
+                req.ContentType = "application/json";
+                req.Headers["Authorization"] = "Bearer " + token;
+                req.ContentLength = bytes.Length;
+                using (var rs = req.GetRequestStream())
+                {
+                    rs.Write(bytes, 0, bytes.Length);
+                }
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                {
+                    return (int)resp.StatusCode >= 200 && (int)resp.StatusCode < 300;
+                }
+            }
+            catch (WebException wex)
+            {
+                string detail = wex.Message;
+                if (wex.Response != null)
+                {
+                    try
+                    {
+                        using (var sr = new StreamReader(wex.Response.GetResponseStream(), Encoding.UTF8))
+                        {
+                            detail = "HTTP " + (int)((HttpWebResponse)wex.Response).StatusCode + ": " + sr.ReadToEnd();
+                        }
+                    }
+                    catch { }
+                }
+                error = detail;
+                return false;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
     }
 
     internal sealed class MainForm : Form
@@ -297,6 +410,10 @@ namespace Trex3MuseConnector
         private long _pairExpiresAt = 0;
         private string _currentPairUrl = "";
         private string _currentPairCode = "";
+        private bool _pairPhoneConfirmed = false;
+        private bool _pairExeApproved = false;
+        private bool _pairUsed = false;
+        private bool _pairPollInFlight = false;
 
         private NotifyIcon _tray;
         private System.Windows.Forms.Timer _watchTimer;
@@ -317,6 +434,8 @@ namespace Trex3MuseConnector
         private PictureBox _picQr;
         private Label _lblPairCode;
         private Label _lblPairExpiry;
+        private Label _lblPairStatus;
+        private Button _btnSendConfig;
         private Label _lblPairNote;
 
         // Settings tab controls
@@ -496,7 +615,7 @@ namespace Trex3MuseConnector
             Color fg = dark ? Color.FromArgb(241, 245, 249) : Color.FromArgb(15, 23, 42);
             Color subFg = dark ? Color.FromArgb(148, 163, 184) : Color.FromArgb(71, 85, 105);
             Color inputBg = dark ? Color.FromArgb(15, 23, 42) : Color.White;
-            Color btnBg = dark ? Color.FromArgb(51, 65, 85) : SystemColors.Control;
+            Color btnBg = dark ? Color.FromArgb(51, 65, 85) : Color.FromArgb(226, 232, 240);
 
             BackColor = bg;
             foreach (TabPage tp in _tabs.TabPages)
@@ -524,9 +643,23 @@ namespace Trex3MuseConnector
             foreach (Control c in parent.Controls)
             {
                 if (c is PictureBox) continue;
-                if (c is Panel || c is GroupBox)
+                string tag = c.Tag as string;
+
+                if (tag == "surface")
+                {
+                    c.BackColor = bg;
+                    c.ForeColor = fg;
+                    ApplyThemeRecursive(c, bg, card, fg, subFg, inputBg, btnBg, dark);
+                }
+                else if (tag == "card" || c is GroupBox)
                 {
                     c.BackColor = card;
+                    c.ForeColor = fg;
+                    ApplyThemeRecursive(c, bg, card, fg, subFg, inputBg, btnBg, dark);
+                }
+                else if (c is TableLayoutPanel || c is FlowLayoutPanel || c is Panel)
+                {
+                    c.BackColor = (parent.Tag as string == "card" || parent is GroupBox) ? card : bg;
                     c.ForeColor = fg;
                     ApplyThemeRecursive(c, bg, card, fg, subFg, inputBg, btnBg, dark);
                 }
@@ -538,7 +671,7 @@ namespace Trex3MuseConnector
                 else if (c is Button)
                 {
                     var b = (Button)c;
-                    if (b.FlatStyle != FlatStyle.Flat)
+                    if (tag != "accent")
                     {
                         b.BackColor = btnBg;
                         b.ForeColor = fg;
@@ -549,25 +682,87 @@ namespace Trex3MuseConnector
                     var ll = (LinkLabel)c;
                     ll.LinkColor = dark ? Color.FromArgb(79, 209, 197) : Color.FromArgb(15, 118, 110);
                     ll.ActiveLinkColor = Color.FromArgb(20, 184, 166);
+                    ll.BackColor = Color.Transparent;
                 }
                 else if (c is Label || c is CheckBox)
                 {
-                    c.ForeColor = (c.Font.Size <= 8.6f && !c.Font.Bold) ? subFg : fg;
-                    if (c.Parent is Panel || c.Parent is GroupBox)
-                        c.BackColor = card;
-                    else
-                        c.BackColor = bg;
+                    if (tag == "muted") c.ForeColor = subFg;
+                    else if (tag == "brand") c.ForeColor = dark ? Color.FromArgb(79, 209, 197) : Color.FromArgb(15, 118, 110);
+                    else if (tag != "status") c.ForeColor = fg;
+                    c.BackColor = Color.Transparent;
                 }
             }
+        }
+
+        private static Panel MakeScrollSurface()
+        {
+            return new Panel
+            {
+                Dock = DockStyle.Fill,
+                AutoScroll = true,
+                Padding = new Padding(16),
+                Tag = "surface"
+            };
+        }
+
+        private static Panel MakeCard(Padding padding)
+        {
+            return new Panel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                BackColor = Color.White,
+                BorderStyle = BorderStyle.FixedSingle,
+                Padding = padding,
+                Margin = new Padding(0, 0, 0, 12),
+                Tag = "card"
+            };
+        }
+
+        private static Button MakeAccentButton(string text, int width, int height)
+        {
+            var b = new Button
+            {
+                Text = text,
+                Size = new Size(width, height),
+                BackColor = Color.FromArgb(15, 118, 110),
+                ForeColor = Color.White,
+                FlatStyle = FlatStyle.Flat,
+                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                Cursor = Cursors.Hand,
+                Tag = "accent",
+                Margin = new Padding(0, 0, 8, 8)
+            };
+            b.FlatAppearance.BorderSize = 0;
+            return b;
+        }
+
+        private static Button MakeSecondaryButton(string text, int width, int height)
+        {
+            var b = new Button
+            {
+                Text = text,
+                Size = new Size(width, height),
+                FlatStyle = FlatStyle.Flat,
+                Font = new Font("Segoe UI", 9f),
+                Cursor = Cursors.Hand,
+                Margin = new Padding(0, 0, 8, 8)
+            };
+            b.FlatAppearance.BorderSize = 1;
+            b.FlatAppearance.BorderColor = Color.FromArgb(148, 163, 184);
+            return b;
         }
 
         private void BuildUi()
         {
             Text = "Muse Connector " + VersionText;
-            Size = new Size(720, 560);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96f, 96f);
+            Size = new Size(820, 650);
             MinimumSize = new Size(680, 520);
             StartPosition = FormStartPosition.CenterScreen;
-            Font = new Font("Segoe UI", 9.5f);
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Regular, GraphicsUnit.Point);
             BackColor = Color.FromArgb(248, 250, 252);
             Icon = CreateAppIcon();
 
@@ -575,34 +770,43 @@ namespace Trex3MuseConnector
             var header = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 64,
+                Height = 68,
                 BackColor = Color.FromArgb(15, 23, 42),
-                Padding = new Padding(18, 10, 18, 10)
+                Padding = new Padding(20, 10, 20, 10)
             };
-            var lblTitle = new Label
+            var hdrLayout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2,
+                BackColor = Color.Transparent
+            };
+            hdrLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            hdrLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            hdrLayout.Controls.Add(new Label
             {
                 Text = "Muse Connector",
                 ForeColor = Color.FromArgb(79, 209, 197),
-                Font = new Font("Segoe UI", 16f, FontStyle.Bold),
+                Font = new Font("Segoe UI", 15.5f, FontStyle.Bold),
                 AutoSize = true,
-                Location = new Point(18, 10)
-            };
-            var lblSub = new Label
+                Margin = new Padding(0)
+            }, 0, 0);
+            hdrLayout.Controls.Add(new Label
             {
                 Text = "Amazfit T-Rex 3 voice bridge to Muse for Windows  •  " + VersionText,
                 ForeColor = Color.FromArgb(148, 163, 184),
                 Font = new Font("Segoe UI", 9f),
                 AutoSize = true,
-                Location = new Point(20, 38)
-            };
-            header.Controls.Add(lblTitle);
-            header.Controls.Add(lblSub);
+                Margin = new Padding(1, 2, 0, 0)
+            }, 0, 1);
+            header.Controls.Add(hdrLayout);
             Controls.Add(header);
 
             _tabs = new TabControl
             {
                 Dock = DockStyle.Fill,
-                Padding = new Point(14, 6)
+                Padding = new Point(14, 6),
+                Font = new Font("Segoe UI", 9.5f)
             };
             _tabs.TabPages.Add(BuildDashboardTab());
             _tabs.TabPages.Add(BuildQrTab());
@@ -615,65 +819,103 @@ namespace Trex3MuseConnector
             _tabs.BringToFront();
         }
 
-        private Label MakeStatusCard(Control parent, int x, int y, int w, string title)
+        private Label MakeStatusCard(TableLayoutPanel grid, int col, string title)
         {
             var card = new Panel
             {
-                Location = new Point(x, y),
-                Size = new Size(w, 64),
+                Dock = DockStyle.Fill,
                 BackColor = Color.White,
-                BorderStyle = BorderStyle.FixedSingle
+                BorderStyle = BorderStyle.FixedSingle,
+                Padding = new Padding(12, 10, 12, 10),
+                Margin = new Padding(col == 0 ? 0 : 6, 0, col == 3 ? 0 : 6, 0),
+                MinimumSize = new Size(120, 72),
+                Tag = "card"
             };
-            card.Controls.Add(new Label
+            var inner = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2,
+                BackColor = Color.Transparent
+            };
+            inner.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            inner.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            inner.Controls.Add(new Label
             {
                 Text = title,
                 ForeColor = Color.FromArgb(100, 116, 139),
-                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
-                Location = new Point(10, 8),
-                AutoSize = true
-            });
+                Font = new Font("Segoe UI", 8f, FontStyle.Bold),
+                AutoSize = true,
+                Tag = "muted",
+                Margin = new Padding(0, 0, 0, 4)
+            }, 0, 0);
             var val = new Label
             {
                 Text = "...",
                 ForeColor = Color.FromArgb(15, 23, 42),
                 Font = new Font("Segoe UI", 11.5f, FontStyle.Bold),
-                Location = new Point(10, 30),
-                Size = new Size(w - 20, 26)
+                AutoSize = true,
+                Anchor = AnchorStyles.Left | AnchorStyles.Top,
+                Tag = "status",
+                Margin = new Padding(0)
             };
-            card.Controls.Add(val);
-            parent.Controls.Add(card);
+            inner.Controls.Add(val, 0, 1);
+            card.Controls.Add(inner);
+            grid.Controls.Add(card, col, 0);
             return val;
         }
 
         private TabPage BuildDashboardTab()
         {
-            var page = new TabPage("Dashboard") { BackColor = Color.FromArgb(248, 250, 252), Padding = new Padding(12) };
-
-            _lblMuseStatus = MakeStatusCard(page, 16, 16, 152, "MUSE APP");
-            _lblConnStatus = MakeStatusCard(page, 180, 16, 152, "CONNECTOR");
-            _lblRelayStatus = MakeStatusCard(page, 344, 16, 160, "CLOUD RELAY");
-            _lblLastActivity = MakeStatusCard(page, 516, 16, 152, "LAST REPLY");
-
-            _btnStartStop = new Button
+            var page = new TabPage("Dashboard");
+            var root = new TableLayoutPanel
             {
-                Text = "Start Connector",
-                Location = new Point(16, 94),
-                Size = new Size(160, 38),
-                BackColor = Color.FromArgb(15, 118, 110),
-                ForeColor = Color.White,
-                FlatStyle = FlatStyle.Flat,
-                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold)
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 5,
+                Padding = new Padding(16),
+                Tag = "surface"
             };
-            _btnStartStop.FlatAppearance.BorderSize = 0;
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            // Row 0: 4 equal status cards
+            var cards = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                ColumnCount = 4,
+                RowCount = 1,
+                Height = 84,
+                Margin = new Padding(0, 0, 0, 12)
+            };
+            for (int i = 0; i < 4; i++) cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25f));
+            _lblMuseStatus = MakeStatusCard(cards, 0, "MUSE APP");
+            _lblConnStatus = MakeStatusCard(cards, 1, "CONNECTOR");
+            _lblRelayStatus = MakeStatusCard(cards, 2, "CLOUD RELAY");
+            _lblLastActivity = MakeStatusCard(cards, 3, "LAST REPLY");
+            root.Controls.Add(cards, 0, 0);
+
+            // Row 1: Action bar
+            var actions = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                WrapContents = true,
+                Margin = new Padding(0, 0, 0, 10)
+            };
+            _btnStartStop = MakeAccentButton("Start Connector", 164, 38);
             _btnStartStop.Click += delegate { ToggleConnector(); };
-            page.Controls.Add(_btnStartStop);
+            actions.Controls.Add(_btnStartStop);
 
             _chkStartWithMuse = new CheckBox
             {
                 Text = "Auto-start/stop with Muse app",
                 Checked = _settings.startWithMuse,
-                Location = new Point(196, 102),
-                AutoSize = true
+                AutoSize = true,
+                Margin = new Padding(12, 9, 14, 6)
             };
             _chkStartWithMuse.CheckedChanged += delegate
             {
@@ -684,14 +926,14 @@ namespace Trex3MuseConnector
                 SettingsStore.Save(_settings, _plainToken);
                 _syncingToggles = false;
             };
-            page.Controls.Add(_chkStartWithMuse);
+            actions.Controls.Add(_chkStartWithMuse);
 
             _chkAutostart = new CheckBox
             {
                 Text = "Start at Windows logon",
                 Checked = IsScheduledTaskInstalled(),
-                Location = new Point(440, 102),
-                AutoSize = true
+                AutoSize = true,
+                Margin = new Padding(4, 9, 0, 6)
             };
             _chkAutostart.CheckedChanged += delegate
             {
@@ -701,211 +943,318 @@ namespace Trex3MuseConnector
                 if (_chkSettingsAutostart != null) _chkSettingsAutostart.Checked = _chkAutostart.Checked;
                 _syncingToggles = false;
             };
-            page.Controls.Add(_chkAutostart);
+            actions.Controls.Add(_chkAutostart);
+            root.Controls.Add(actions, 0, 1);
 
-            // Setup checklist
+            // Row 2: Setup checklist card
             var grp = new GroupBox
             {
                 Text = "Quick Setup Checklist",
-                Location = new Point(16, 146),
-                Size = new Size(652, 114),
-                BackColor = Color.White
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                Padding = new Padding(14, 10, 14, 12),
+                Margin = new Padding(0, 0, 0, 12),
+                Tag = "card"
             };
             grp.Controls.Add(new Label
             {
                 Text =
                     "1. Open the Muse Windows app (connector starts automatically if checked above).\r\n" +
-                    "2. Open the 'Pair Phone (QR)' tab and scan with your phone camera, then paste into Zepp app Settings.\r\n" +
+                    "2. Open 'Pair Phone (QR)' → scan with phone Camera → tap Confirm This Phone → tap Send config here → tap Auto-fill in Zepp.\r\n" +
                     "3. On your Amazfit T-Rex 3, open Muse Connector and tap Ping, then Speak!\r\n\r\n" +
-                    "Note: Zepp OS requires installing the small Watch App + Side Service inside the Zepp phone app.",
-                Location = new Point(14, 24),
-                Size = new Size(624, 82),
-                ForeColor = Color.FromArgb(51, 65, 85),
-                Font = new Font("Segoe UI", 9f)
+                    "Note: Zepp OS requires the small Watch App + Side Service inside the Zepp phone app.",
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                Font = new Font("Segoe UI", 9f),
+                Tag = "muted"
             });
-            page.Controls.Add(grp);
+            root.Controls.Add(grp, 0, 2);
 
-            // Test buttons
-            var btnPing = new Button { Text = "Ping Relay", Location = new Point(16, 274), Size = new Size(124, 34) };
+            // Row 3: Test buttons
+            var tests = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                WrapContents = true,
+                Margin = new Padding(0, 0, 0, 8)
+            };
+            var btnPing = MakeSecondaryButton("Ping Relay", 124, 34);
             btnPing.Click += delegate { RunRelayPingUi(); };
-            var btnPaste = new Button { Text = "Paste Test", Location = new Point(150, 274), Size = new Size(124, 34) };
+            var btnPaste = MakeSecondaryButton("Paste Test", 124, 34);
             btnPaste.Click += delegate { RunConnectorFlagAsync("--paste-test"); };
-            var btnApprove = new Button { Text = "Approval Test", Location = new Point(284, 274), Size = new Size(134, 34) };
+            var btnApprove = MakeSecondaryButton("Approval Test", 136, 34);
             btnApprove.Click += delegate { RunConnectorFlagAsync("--approval-test"); };
-            var btnPairNow = new Button { Text = "Pair Phone (QR) →", Location = new Point(512, 274), Size = new Size(156, 34) };
+            var btnPairNow = MakeSecondaryButton("Pair Phone (QR) →", 160, 34);
             btnPairNow.Click += delegate { _tabs.SelectedIndex = 1; };
-            page.Controls.AddRange(new Control[] { btnPing, btnPaste, btnApprove, btnPairNow });
+            tests.Controls.AddRange(new Control[] { btnPing, btnPaste, btnApprove, btnPairNow });
+            root.Controls.Add(tests, 0, 3);
 
+            // Row 4: Output console fills remaining height
             _txtTestOutput = new TextBox
             {
-                Location = new Point(16, 320),
-                Size = new Size(652, 122),
+                Dock = DockStyle.Fill,
+                MinimumSize = new Size(0, 120),
                 Multiline = true,
                 ReadOnly = true,
                 ScrollBars = ScrollBars.Vertical,
-                Font = new Font("Consolas", 8.5f),
+                Font = new Font("Consolas", 8.75f),
                 BackColor = Color.FromArgb(15, 23, 42),
                 ForeColor = Color.FromArgb(226, 232, 240),
                 Text = "Ready. Use the test buttons above to verify relay connectivity, paste, or approval scanning."
             };
-            page.Controls.Add(_txtTestOutput);
+            root.Controls.Add(_txtTestOutput, 0, 4);
+
+            page.Controls.Add(root);
             return page;
         }
 
         private TabPage BuildQrTab()
         {
-            var page = new TabPage("Pair Phone (QR)") { BackColor = Color.FromArgb(248, 250, 252) };
+            var page = new TabPage("Pair Phone (QR)");
+            var surface = MakeScrollSurface();
 
+            var layout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                ColumnCount = 2,
+                RowCount = 1,
+                Margin = new Padding(0)
+            };
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 316f));
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+
+            var qrCard = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = 304,
+                BackColor = Color.White,
+                BorderStyle = BorderStyle.FixedSingle,
+                Padding = new Padding(12),
+                Margin = new Padding(0, 0, 18, 12),
+                Tag = "card"
+            };
             _picQr = new PictureBox
             {
-                Location = new Point(28, 24),
-                Size = new Size(276, 276),
+                Dock = DockStyle.Fill,
                 SizeMode = PictureBoxSizeMode.Zoom,
-                BackColor = Color.White,
-                BorderStyle = BorderStyle.FixedSingle
+                BackColor = Color.White
             };
-            page.Controls.Add(_picQr);
+            qrCard.Controls.Add(_picQr);
+            layout.Controls.Add(qrCard, 0, 0);
 
-            var lblH = new Label
+            var right = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                ColumnCount = 1,
+                RowCount = 6,
+                Margin = new Padding(0)
+            };
+            right.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            right.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            right.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            right.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            right.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            right.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            right.Controls.Add(new Label
             {
                 Text = "Scan with your phone camera",
-                Font = new Font("Segoe UI", 13f, FontStyle.Bold),
-                ForeColor = Color.FromArgb(15, 23, 42),
-                Location = new Point(328, 24),
-                AutoSize = true
-            };
+                Font = new Font("Segoe UI", 13.5f, FontStyle.Bold),
+                AutoSize = true,
+                Margin = new Padding(0, 0, 0, 4)
+            }, 0, 0);
+
             _lblPairCode = new Label
             {
                 Text = "---- ----",
                 Font = new Font("Consolas", 22f, FontStyle.Bold),
-                ForeColor = Color.FromArgb(15, 118, 110),
-                Location = new Point(328, 60),
-                Size = new Size(340, 44)
+                AutoSize = true,
+                Tag = "brand",
+                Margin = new Padding(0, 0, 0, 4)
             };
+            right.Controls.Add(_lblPairCode, 0, 1);
+
             _lblPairExpiry = new Label
             {
                 Text = "Click 'Generate New QR' to create a 5-minute one-time code.",
-                ForeColor = Color.FromArgb(100, 116, 139),
-                Location = new Point(328, 108),
-                Size = new Size(340, 24)
+                AutoSize = true,
+                Tag = "muted",
+                Margin = new Padding(0, 0, 0, 12)
             };
-            var btnGen = new Button
+            right.Controls.Add(_lblPairExpiry, 0, 2);
+
+            var btnRow = new FlowLayoutPanel
             {
-                Text = "Generate New QR",
-                Location = new Point(328, 144),
-                Size = new Size(164, 38),
-                BackColor = Color.FromArgb(15, 118, 110),
-                ForeColor = Color.White,
-                FlatStyle = FlatStyle.Flat,
-                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold)
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                WrapContents = true,
+                Margin = new Padding(0, 0, 0, 8)
             };
-            btnGen.FlatAppearance.BorderSize = 0;
+            var btnGen = MakeAccentButton("Generate New QR", 160, 38);
             btnGen.Click += delegate { GeneratePairingQrAsync(); };
 
-            var btnCopyLink = new Button { Text = "Copy Link", Location = new Point(502, 144), Size = new Size(82, 38) };
+            _btnSendConfig = MakeAccentButton("Send config", 132, 38);
+            _btnSendConfig.Enabled = false;
+            _btnSendConfig.BackColor = Color.FromArgb(100, 116, 139);
+            _btnSendConfig.Click += delegate { SendPairConfigAsync(); };
+
+            var btnCopyLink = MakeSecondaryButton("Copy Link", 96, 38);
             btnCopyLink.Click += delegate
             {
                 if (!string.IsNullOrEmpty(_currentPairUrl)) Clipboard.SetText(_currentPairUrl);
             };
-            var btnCopyCode = new Button { Text = "Copy Code", Location = new Point(590, 144), Size = new Size(86, 38) };
+            var btnCopyCode = MakeSecondaryButton("Copy Code", 96, 38);
             btnCopyCode.Click += delegate
             {
                 if (!string.IsNullOrEmpty(_currentPairCode)) Clipboard.SetText(_currentPairCode);
             };
+            btnRow.Controls.AddRange(new Control[] { btnGen, _btnSendConfig, btnCopyLink, btnCopyCode });
+            right.Controls.Add(btnRow, 0, 3);
 
+            _lblPairStatus = new Label
+            {
+                Text = "Status: Waiting to generate QR.",
+                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                AutoSize = true,
+                Tag = "status",
+                ForeColor = Color.FromArgb(100, 116, 139),
+                Margin = new Padding(0, 4, 0, 12)
+            };
+            right.Controls.Add(_lblPairStatus, 0, 4);
+
+            var infoCard = MakeCard(new Padding(14));
             _lblPairNote = new Label
             {
                 Text =
-                    "How to pair:\r\n" +
-                    "1. Point your phone camera at the QR code.\r\n" +
-                    "2. Tap 'Copy Pairing Link' on the web page that opens.\r\n" +
-                    "3. Open Zepp app → Muse Connector → Settings.\r\n" +
-                    "4. Paste into 'Pairing Link or Code' and tap Pair.\r\n\r\n" +
-                    "Why one paste? Mobile browsers cannot write directly into\r\n" +
-                    "Zepp app storage. The code works once and expires in 5 min.",
-                Location = new Point(328, 198),
-                Size = new Size(348, 148),
-                ForeColor = Color.FromArgb(51, 65, 85),
-                Font = new Font("Segoe UI", 9f)
+                    "Auto-fill pairing (recommended):\r\n" +
+                    "1. Point your phone Camera at the QR code.\r\n" +
+                    "2. Tap 'Confirm This Phone' on the page that opens.\r\n" +
+                    "3. Here in Muse Connector, tap 'Send config'.\r\n" +
+                    "4. Open Zepp → Muse Connector → Settings and tap 'Auto-fill'.\r\n\r\n" +
+                    "Fallback: You can still tap 'Copy Pairing Link' on the phone page\r\n" +
+                    "and paste it in Zepp settings under 'Pairing Link or Code'.\r\n" +
+                    "One-time code, expires in 5 minutes.",
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                Font = new Font("Segoe UI", 9f),
+                Tag = "muted"
             };
+            infoCard.Controls.Add(_lblPairNote);
+            right.Controls.Add(infoCard, 0, 5);
 
-            page.Controls.AddRange(new Control[] { lblH, _lblPairCode, _lblPairExpiry, btnGen, btnCopyLink, btnCopyCode, _lblPairNote });
+            layout.Controls.Add(right, 1, 0);
+            surface.Controls.Add(layout);
+            page.Controls.Add(surface);
             return page;
         }
 
         private TabPage BuildSettingsTab()
         {
-            var page = new TabPage("Settings") { BackColor = Color.FromArgb(248, 250, 252) };
+            var page = new TabPage("Settings");
+            var surface = MakeScrollSurface();
 
-            page.Controls.Add(new Label
+            var stack = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                ColumnCount = 1,
+                RowCount = 4,
+                Margin = new Padding(0)
+            };
+            stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            // Relay card
+            var relayCard = new GroupBox
+            {
+                Text = "Cloud Relay Connection",
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                Padding = new Padding(14, 12, 14, 14),
+                Margin = new Padding(0, 0, 0, 12),
+                Tag = "card"
+            };
+            var relayGrid = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                ColumnCount = 2,
+                RowCount = 6
+            };
+            relayGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            relayGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 96f));
+
+            relayGrid.Controls.Add(new Label
             {
                 Text = "Cloud Relay URL",
                 Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
-                Location = new Point(24, 28),
-                AutoSize = true
-            });
+                AutoSize = true,
+                Margin = new Padding(0, 0, 0, 4)
+            }, 0, 0);
+            relayGrid.SetColumnSpan(relayGrid.GetControlFromPosition(0, 0), 2);
+
             _txtRelayUrl = new TextBox
             {
                 Text = _settings.relayUrl,
-                Location = new Point(24, 52),
-                Size = new Size(632, 28)
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, 0, 0, 4)
             };
-            page.Controls.Add(_txtRelayUrl);
-            page.Controls.Add(new Label
+            relayGrid.Controls.Add(_txtRelayUrl, 0, 1);
+            relayGrid.SetColumnSpan(_txtRelayUrl, 2);
+
+            var lblUrlHelp = new Label
             {
                 Text = "Your HTTPS relay endpoint (e.g. https://trex3-muse-relay.<name>.workers.dev).",
-                ForeColor = Color.FromArgb(100, 116, 139),
-                Location = new Point(24, 84),
-                AutoSize = true
-            });
+                AutoSize = true,
+                Tag = "muted",
+                Font = new Font("Segoe UI", 8.5f),
+                Margin = new Padding(0, 0, 0, 10)
+            };
+            relayGrid.Controls.Add(lblUrlHelp, 0, 2);
+            relayGrid.SetColumnSpan(lblUrlHelp, 2);
 
-            page.Controls.Add(new Label
+            var lblTok = new Label
             {
                 Text = "Relay Token (secret, stored DPAPI-encrypted on this Windows account)",
                 Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
-                Location = new Point(24, 122),
-                AutoSize = true
-            });
+                AutoSize = true,
+                Margin = new Padding(0, 0, 0, 4)
+            };
+            relayGrid.Controls.Add(lblTok, 0, 3);
+            relayGrid.SetColumnSpan(lblTok, 2);
+
             _txtRelayToken = new TextBox
             {
                 Text = _plainToken,
                 UseSystemPasswordChar = true,
-                Location = new Point(24, 146),
-                Size = new Size(534, 28)
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, 2, 8, 6)
             };
-            _btnShowToken = new Button
-            {
-                Text = "Show",
-                Location = new Point(568, 145),
-                Size = new Size(88, 29)
-            };
+            _btnShowToken = MakeSecondaryButton("Show", 88, 30);
+            _btnShowToken.Dock = DockStyle.Fill;
+            _btnShowToken.Margin = new Padding(0, 0, 0, 6);
             _btnShowToken.Click += delegate
             {
                 _txtRelayToken.UseSystemPasswordChar = !_txtRelayToken.UseSystemPasswordChar;
                 _btnShowToken.Text = _txtRelayToken.UseSystemPasswordChar ? "Show" : "Hide";
             };
-            page.Controls.Add(_txtRelayToken);
-            page.Controls.Add(_btnShowToken);
+            relayGrid.Controls.Add(_txtRelayToken, 0, 4);
+            relayGrid.Controls.Add(_btnShowToken, 1, 4);
 
-            var btnSave = new Button
+            var saveRow = new FlowLayoutPanel
             {
-                Text = "Save Settings",
-                Location = new Point(24, 198),
-                Size = new Size(140, 38),
-                BackColor = Color.FromArgb(15, 118, 110),
-                ForeColor = Color.White,
-                FlatStyle = FlatStyle.Flat,
-                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold)
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                WrapContents = true,
+                Margin = new Padding(0, 6, 0, 0)
             };
-            btnSave.FlatAppearance.BorderSize = 0;
+            var btnSave = MakeAccentButton("Save Settings", 142, 36);
             btnSave.Click += delegate { SaveSettingsFromUi(); };
-
-            var btnNewToken = new Button
-            {
-                Text = "Generate New Token",
-                Location = new Point(176, 198),
-                Size = new Size(168, 38)
-            };
+            var btnNewToken = MakeSecondaryButton("Generate New Token", 168, 36);
             btnNewToken.Click += delegate
             {
                 var r = MessageBox.Show(
@@ -920,29 +1269,49 @@ namespace Trex3MuseConnector
                     _lblSettingsStatus.Text = "New token generated (click Save Settings to persist).";
                 }
             };
+            saveRow.Controls.AddRange(new Control[] { btnSave, btnNewToken });
+            relayGrid.Controls.Add(saveRow, 0, 5);
+            relayGrid.SetColumnSpan(saveRow, 2);
+
+            relayCard.Controls.Add(relayGrid);
+            stack.Controls.Add(relayCard, 0, 0);
 
             _lblSettingsStatus = new Label
             {
                 Text = "Settings stored at: " + SettingsStore.SettingsPath,
-                ForeColor = Color.FromArgb(100, 116, 139),
-                Location = new Point(24, 246),
-                Size = new Size(632, 22)
+                AutoSize = true,
+                Tag = "muted",
+                Font = new Font("Segoe UI", 8.5f),
+                Margin = new Padding(2, 0, 0, 12)
             };
+            stack.Controls.Add(_lblSettingsStatus, 0, 1);
 
+            // Behavior & Appearance card
             var grpPrefs = new GroupBox
             {
                 Text = "App Behavior & Appearance",
-                Location = new Point(24, 278),
-                Size = new Size(632, 118),
-                BackColor = Color.White
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                Padding = new Padding(14, 12, 14, 14),
+                Margin = new Padding(0, 0, 0, 12),
+                Tag = "card"
             };
+            var prefGrid = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                ColumnCount = 2,
+                RowCount = 3
+            };
+            prefGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 58f));
+            prefGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42f));
 
             _chkCloseToTray = new CheckBox
             {
                 Text = "Close to tray (X button minimizes instead of quitting)",
                 Checked = _settings.closeToTray,
-                Location = new Point(16, 26),
-                AutoSize = true
+                AutoSize = true,
+                Margin = new Padding(0, 2, 12, 8)
             };
             _chkCloseToTray.CheckedChanged += delegate
             {
@@ -954,8 +1323,8 @@ namespace Trex3MuseConnector
             {
                 Text = "Dark mode (keeps QR code white for camera scanning)",
                 Checked = _settings.darkMode,
-                Location = new Point(16, 54),
-                AutoSize = true
+                AutoSize = true,
+                Margin = new Padding(0, 2, 12, 8)
             };
             _chkDarkMode.CheckedChanged += delegate
             {
@@ -968,8 +1337,8 @@ namespace Trex3MuseConnector
             {
                 Text = "Show tray notifications on connect / error",
                 Checked = _settings.showNotifications,
-                Location = new Point(16, 82),
-                AutoSize = true
+                AutoSize = true,
+                Margin = new Padding(0, 2, 12, 2)
             };
             _chkNotifications.CheckedChanged += delegate
             {
@@ -981,8 +1350,8 @@ namespace Trex3MuseConnector
             {
                 Text = "Start connector with Muse",
                 Checked = _settings.startWithMuse,
-                Location = new Point(384, 26),
-                AutoSize = true
+                AutoSize = true,
+                Margin = new Padding(0, 2, 0, 8)
             };
             _chkSettingsStartWithMuse.CheckedChanged += delegate
             {
@@ -998,8 +1367,8 @@ namespace Trex3MuseConnector
             {
                 Text = "Start with Windows",
                 Checked = IsScheduledTaskInstalled(),
-                Location = new Point(384, 54),
-                AutoSize = true
+                AutoSize = true,
+                Margin = new Padding(0, 2, 0, 8)
             };
             _chkSettingsAutostart.CheckedChanged += delegate
             {
@@ -1010,103 +1379,133 @@ namespace Trex3MuseConnector
                 _syncingToggles = false;
             };
 
-            grpPrefs.Controls.AddRange(new Control[]
-            {
-                _chkCloseToTray, _chkDarkMode, _chkNotifications, _chkSettingsStartWithMuse, _chkSettingsAutostart
-            });
+            prefGrid.Controls.Add(_chkCloseToTray, 0, 0);
+            prefGrid.Controls.Add(_chkSettingsStartWithMuse, 1, 0);
+            prefGrid.Controls.Add(_chkDarkMode, 0, 1);
+            prefGrid.Controls.Add(_chkSettingsAutostart, 1, 1);
+            prefGrid.Controls.Add(_chkNotifications, 0, 2);
 
-            page.Controls.Add(new Label
+            grpPrefs.Controls.Add(prefGrid);
+            stack.Controls.Add(grpPrefs, 0, 2);
+
+            stack.Controls.Add(new Label
             {
                 Text = "Multi-user note: each relay uses one RELAY_TOKEN today. New users should deploy their own free Cloudflare Worker (docs/CLOUD-DEPLOY.md).",
-                ForeColor = Color.FromArgb(71, 85, 105),
-                Location = new Point(24, 408),
-                Size = new Size(632, 34)
-            });
+                AutoSize = true,
+                Dock = DockStyle.Top,
+                Tag = "muted",
+                Font = new Font("Segoe UI", 8.5f),
+                Margin = new Padding(2, 0, 0, 8)
+            }, 0, 3);
 
-            page.Controls.AddRange(new Control[] { btnSave, btnNewToken, _lblSettingsStatus, grpPrefs });
+            surface.Controls.Add(stack);
+            page.Controls.Add(surface);
             return page;
         }
 
         private TabPage BuildHelpTab()
         {
-            var page = new TabPage("Help") { BackColor = Color.FromArgb(248, 250, 252) };
+            var page = new TabPage("Help");
+            var surface = MakeScrollSurface();
+
+            var stack = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                ColumnCount = 1,
+                RowCount = 2
+            };
+            stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             var grpSteps = new GroupBox
             {
                 Text = "How to Set Up & Use",
-                Location = new Point(20, 20),
-                Size = new Size(644, 198),
-                BackColor = Color.White
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                Padding = new Padding(16, 12, 16, 14),
+                Margin = new Padding(0, 0, 0, 14),
+                Tag = "card"
             };
             grpSteps.Controls.Add(new Label
             {
                 Text =
-                    "1. Install watch app: Enable Developer Mode in Zepp app → scan the Zeus preview QR to install\r\n" +
-                    "    Muse Connector on your Amazfit T-Rex 3.\r\n\r\n" +
-                    "2. Pair your phone: Open 'Pair Phone (QR)' tab → click Generate New QR → scan with your phone\r\n" +
-                    "    Camera app → tap Copy Pairing Link → paste into Zepp app → Muse Connector → Settings → Pair.\r\n\r\n" +
-                    "3. Talk from your watch: Tap Ping to confirm 'Relay OK', then tap Speak (or Type).\r\n\r\n" +
-                    "4. Approvals: When Muse asks permission on your laptop, watch vibrates and shows Approve/Deny.\r\n" +
-                    "    Press top-right SELECT (or tap Approve) to allow once, BACK (or tap Deny) to reject.\r\n" +
-                    "    Voice cannot approve requests.",
-                Location = new Point(16, 26),
-                Size = new Size(612, 162),
-                Font = new Font("Segoe UI", 9.2f)
+                    "1. Install watch app: Enable Developer Mode in Zepp app → scan the Zeus preview QR to install Muse Connector on your Amazfit T-Rex 3.\r\n\r\n" +
+                    "2. Pair your phone (Auto-fill): Open 'Pair Phone (QR)' → click Generate New QR → scan with your phone Camera app → tap 'Confirm This Phone' → return here and tap 'Send config' → open Zepp → Muse Connector → Settings and tap 'Auto-fill'.\r\n\r\n" +
+                    "3. Fallback pairing: Copy the link on the phone page and paste into 'Pairing Link or Code' in Zepp settings.\r\n\r\n" +
+                    "4. Talk from your watch: Tap Ping to confirm 'Relay OK', then tap Speak (or Type).\r\n\r\n" +
+                    "5. Approvals: When Muse asks permission on your laptop, your watch vibrates and shows Approve / Deny. Press top-right SELECT (or tap Approve) to allow once, BACK (or tap Deny) to reject. Voice cannot approve requests.",
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                Font = new Font("Segoe UI", 9.25f)
             });
-            page.Controls.Add(grpSteps);
+            stack.Controls.Add(grpSteps, 0, 0);
 
             var grpTrouble = new GroupBox
             {
                 Text = "Troubleshooting Checklist",
-                Location = new Point(20, 232),
-                Size = new Size(644, 148),
-                BackColor = Color.White
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                Padding = new Padding(16, 12, 16, 14),
+                Margin = new Padding(0, 0, 0, 8),
+                Tag = "card"
             };
             grpTrouble.Controls.Add(new Label
             {
                 Text =
-                    "• Zepp app battery: On your phone, set Zepp battery usage to Unrestricted so background\r\n" +
-                    "  bridging keeps working while the screen is locked.\r\n\r\n" +
+                    "• Zepp app battery: On your phone, set Zepp battery usage to Unrestricted so background bridging keeps working while the screen is locked.\r\n\r\n" +
                     "• Bluetooth: Keep Bluetooth ON and watch connected to your phone.\r\n\r\n" +
                     "• Muse app: Keep the Muse Windows app open on your PC (it may stay minimized in the taskbar).\r\n\r\n" +
-                    "• Logs: Check the Logs tab if a prompt fails or times out.",
-                Location = new Point(16, 26),
-                Size = new Size(612, 112),
-                Font = new Font("Segoe UI", 9.2f)
+                    "• Logs: Check the Logs tab if a prompt fails or times out.\r\n\r\n" +
+                    "• Dark mode / blurry text: Restart the app once after changing Windows display scaling.",
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                Font = new Font("Segoe UI", 9.25f)
             });
-            page.Controls.Add(grpTrouble);
+            stack.Controls.Add(grpTrouble, 0, 1);
+
+            surface.Controls.Add(stack);
+            page.Controls.Add(surface);
             return page;
         }
 
         private TabPage BuildAboutTab()
         {
-            var page = new TabPage("About") { BackColor = Color.FromArgb(248, 250, 252) };
+            var page = new TabPage("About");
+            var surface = MakeScrollSurface();
 
-            var card = new Panel
+            var card = MakeCard(new Padding(24, 22, 24, 22));
+            var grid = new TableLayoutPanel
             {
-                Location = new Point(24, 24),
-                Size = new Size(636, 286),
-                BackColor = Color.White,
-                BorderStyle = BorderStyle.FixedSingle
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                ColumnCount = 1,
+                RowCount = 4
             };
+            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-            card.Controls.Add(new Label
+            grid.Controls.Add(new Label
             {
                 Text = "Muse Connector",
-                Font = new Font("Segoe UI", 18f, FontStyle.Bold),
-                ForeColor = Color.FromArgb(15, 118, 110),
-                Location = new Point(22, 20),
-                AutoSize = true
-            });
-            card.Controls.Add(new Label
+                Font = new Font("Segoe UI", 19f, FontStyle.Bold),
+                AutoSize = true,
+                Tag = "brand",
+                Margin = new Padding(0, 0, 0, 4)
+            }, 0, 0);
+
+            grid.Controls.Add(new Label
             {
                 Text = "Version " + VersionText + "  •  Free & open personal watch-to-Muse bridge",
                 Font = new Font("Segoe UI", 9.5f),
-                ForeColor = Color.FromArgb(100, 116, 139),
-                Location = new Point(24, 56),
-                AutoSize = true
-            });
-            card.Controls.Add(new Label
+                AutoSize = true,
+                Tag = "muted",
+                Margin = new Padding(0, 0, 0, 16)
+            }, 0, 1);
+
+            grid.Controls.Add(new Label
             {
                 Text =
                     "Created by: Swayam Mengle\r\n\r\n" +
@@ -1114,50 +1513,74 @@ namespace Trex3MuseConnector
                     "Relay: Permanently free Cloudflare Workers + SQLite Durable Object\r\n" +
                     "            (optional local Node.js relay included in relay/server.js)\r\n\r\n" +
                     "Note: Zepp OS requires the Watch App + Side Service inside the Zepp phone app.",
+                AutoSize = true,
                 Font = new Font("Segoe UI", 9.5f),
-                Location = new Point(24, 96),
-                Size = new Size(588, 132)
-            });
+                Margin = new Padding(0, 0, 0, 18)
+            }, 0, 2);
 
             var lnk = new LinkLabel
             {
                 Text = "https://github.com/Swayamengle/trex3-muse-connector",
                 Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
-                Location = new Point(24, 238),
-                AutoSize = true
+                AutoSize = true,
+                Margin = new Padding(0)
             };
             lnk.LinkClicked += delegate
             {
                 try { Process.Start("https://github.com/Swayamengle/trex3-muse-connector"); } catch { }
             };
-            card.Controls.Add(lnk);
-            page.Controls.Add(card);
+            grid.Controls.Add(lnk, 0, 3);
+
+            card.Controls.Add(grid);
+            surface.Controls.Add(card);
+            page.Controls.Add(surface);
             return page;
         }
 
         private TabPage BuildLogsTab()
         {
-            var page = new TabPage("Logs") { BackColor = Color.FromArgb(248, 250, 252) };
-            var btnRefresh = new Button { Text = "Refresh", Location = new Point(16, 12), Size = new Size(92, 30) };
+            var page = new TabPage("Logs");
+            var root = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2,
+                Padding = new Padding(16),
+                Tag = "surface"
+            };
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            var bar = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                Margin = new Padding(0, 0, 0, 8)
+            };
+            var btnRefresh = MakeSecondaryButton("Refresh", 96, 32);
             btnRefresh.Click += delegate { LoadLogsTail(); };
-            var btnOpenDir = new Button { Text = "Open Log Folder", Location = new Point(116, 12), Size = new Size(132, 30) };
+            var btnOpenDir = MakeSecondaryButton("Open Log Folder", 136, 32);
             btnOpenDir.Click += delegate
             {
                 try { Process.Start("explorer.exe", Path.GetDirectoryName(_connectorLogPath)); } catch { }
             };
+            bar.Controls.AddRange(new Control[] { btnRefresh, btnOpenDir });
+            root.Controls.Add(bar, 0, 0);
+
             _txtLogs = new TextBox
             {
-                Location = new Point(16, 50),
-                Size = new Size(652, 392),
+                Dock = DockStyle.Fill,
                 Multiline = true,
                 ReadOnly = true,
                 ScrollBars = ScrollBars.Both,
                 WordWrap = false,
-                Font = new Font("Consolas", 8.25f),
+                Font = new Font("Consolas", 8.5f),
                 BackColor = Color.FromArgb(15, 23, 42),
                 ForeColor = Color.FromArgb(226, 232, 240)
             };
-            page.Controls.AddRange(new Control[] { btnRefresh, btnOpenDir, _txtLogs });
+            root.Controls.Add(_txtLogs, 0, 1);
+
+            page.Controls.Add(root);
             return page;
         }
 
@@ -1417,6 +1840,13 @@ namespace Trex3MuseConnector
         private void GeneratePairingQrAsync()
         {
             _lblPairExpiry.Text = "Creating one-time pairing code...";
+            _lblPairStatus.Text = "Status: Creating code...";
+            _lblPairStatus.ForeColor = Color.FromArgb(2, 132, 199);
+            _pairPhoneConfirmed = false;
+            _pairExeApproved = false;
+            _pairUsed = false;
+            _btnSendConfig.Enabled = false;
+            _btnSendConfig.BackColor = Color.FromArgb(100, 116, 139);
             string url = _settings.relayUrl;
             string tok = _plainToken;
             ThreadPool.QueueUserWorkItem(delegate
@@ -1429,12 +1859,16 @@ namespace Trex3MuseConnector
                     if (!ok)
                     {
                         _lblPairExpiry.Text = "Error: " + err;
+                        _lblPairStatus.Text = "Status: Failed to create QR.";
+                        _lblPairStatus.ForeColor = Color.FromArgb(185, 28, 28);
                         return;
                     }
                     _currentPairCode = code;
                     _currentPairUrl = pairUrl;
                     _pairExpiresAt = exp;
                     _lblPairCode.Text = code;
+                    _lblPairStatus.Text = "Status: Waiting for phone Camera scan + Confirm...";
+                    _lblPairStatus.ForeColor = Color.FromArgb(2, 132, 199);
                     try
                     {
                         var old = _picQr.Image;
@@ -1447,6 +1881,94 @@ namespace Trex3MuseConnector
                     }
                     Log("INFO", "Generated pairing QR (code=" + code + ")");
                 });
+            });
+        }
+
+        private void SendPairConfigAsync()
+        {
+            if (string.IsNullOrEmpty(_currentPairCode) || !_pairPhoneConfirmed || _pairUsed) return;
+            _btnSendConfig.Enabled = false;
+            _lblPairStatus.Text = "Status: Approving config release...";
+            _lblPairStatus.ForeColor = Color.FromArgb(2, 132, 199);
+            string url = _settings.relayUrl;
+            string tok = _plainToken;
+            string code = _currentPairCode;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string err;
+                bool ok = RelayHttp.ApprovePairCode(url, tok, code, out err);
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    if (!ok)
+                    {
+                        _lblPairStatus.Text = "Status: Send config failed — " + err;
+                        _lblPairStatus.ForeColor = Color.FromArgb(185, 28, 28);
+                        _btnSendConfig.Enabled = _pairPhoneConfirmed && !_pairUsed;
+                        return;
+                    }
+                    _pairExeApproved = true;
+                    _btnSendConfig.BackColor = Color.FromArgb(5, 150, 105);
+                    _lblPairStatus.Text = "Config ready! Open Zepp Settings and tap Auto-fill.";
+                    _lblPairStatus.ForeColor = Color.FromArgb(5, 150, 105);
+                    Log("INFO", "Approved pairing config release (code=" + code + ")");
+                });
+            });
+        }
+
+        private void PollPairStatusAsync()
+        {
+            if (_pairPollInFlight || string.IsNullOrEmpty(_currentPairCode) || _pairUsed) return;
+            long nowMs = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+            if (_pairExpiresAt > 0 && nowMs >= _pairExpiresAt) return;
+
+            _pairPollInFlight = true;
+            string url = _settings.relayUrl;
+            string tok = _plainToken;
+            string code = _currentPairCode;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                bool phoneConfirmed, exeApproved, used;
+                long exp;
+                string err;
+                bool ok = RelayHttp.GetPairStatus(url, tok, code, out phoneConfirmed, out exeApproved, out used, out exp, out err);
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        _pairPollInFlight = false;
+                        if (!ok || code != _currentPairCode) return;
+                        _pairPhoneConfirmed = phoneConfirmed;
+                        _pairExeApproved = exeApproved;
+                        _pairUsed = used;
+                        if (used)
+                        {
+                            _btnSendConfig.Enabled = false;
+                            _btnSendConfig.BackColor = Color.FromArgb(100, 116, 139);
+                            _lblPairStatus.Text = "Paired! Config delivered to Zepp settings.";
+                            _lblPairStatus.ForeColor = Color.FromArgb(5, 150, 105);
+                            Notify("Muse Connector", "Phone paired successfully via Auto-fill!", ToolTipIcon.Info);
+                            Log("INFO", "Pairing completed via auto-fill/claim (code=" + code + ")");
+                        }
+                        else if (exeApproved)
+                        {
+                            _btnSendConfig.Enabled = false;
+                            _btnSendConfig.BackColor = Color.FromArgb(5, 150, 105);
+                            _lblPairStatus.Text = "Config ready! Open Zepp Settings and tap Auto-fill.";
+                            _lblPairStatus.ForeColor = Color.FromArgb(5, 150, 105);
+                        }
+                        else if (phoneConfirmed)
+                        {
+                            _btnSendConfig.Enabled = true;
+                            _btnSendConfig.BackColor = Color.FromArgb(15, 118, 110);
+                            _lblPairStatus.Text = "Phone confirmed! Tap Send config above.";
+                            _lblPairStatus.ForeColor = Color.FromArgb(15, 118, 110);
+                        }
+                    });
+                }
+                catch
+                {
+                    _pairPollInFlight = false;
+                }
             });
         }
 
@@ -1515,10 +2037,13 @@ namespace Trex3MuseConnector
                 if (remSec > 0)
                 {
                     _lblPairExpiry.Text = string.Format("Expires in {0}:{1:D2}  (one-time use)", remSec / 60, remSec % 60);
+                    if (!_pairUsed) PollPairStatusAsync();
                 }
                 else
                 {
                     _lblPairExpiry.Text = "Code expired — click Generate New QR.";
+                    _btnSendConfig.Enabled = false;
+                    _btnSendConfig.BackColor = Color.FromArgb(100, 116, 139);
                 }
             }
 
@@ -1579,6 +2104,23 @@ namespace Trex3MuseConnector
 
     internal static class Program
     {
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
+        private static void EnableDpiAwareness()
+        {
+            try
+            {
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+                if (SetProcessDpiAwarenessContext((IntPtr)(-4))) return;
+            }
+            catch { }
+            try { SetProcessDPIAware(); } catch { }
+        }
+
         private static string FindRepoRoot()
         {
             string exeDir = AppDomain.CurrentDomain.BaseDirectory;
@@ -1652,6 +2194,7 @@ namespace Trex3MuseConnector
                 bool createdEvent;
                 using (var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, showEventName, out createdEvent))
                 {
+                    EnableDpiAwareness();
                     Application.EnableVisualStyles();
                     Application.SetCompatibleTextRenderingDefault(false);
                     var form = new MainForm(FindRepoRoot(), startMinimized);

@@ -3,8 +3,12 @@ export const SETTINGS_KEYS = {
   RELAY_TOKEN: 'relayToken',
   PAIR_CODE: 'pairCode',
   PAIR_REQUEST: 'pairRequest',
+  PAIR_AUTOFILL_REQUEST: 'pairAutofillRequest',
   PAIR_STATUS: 'pairStatus',
+  CLEAR_TOKEN_ARMED_AT: 'clearTokenArmedAt',
 }
+
+export const DEFAULT_RELAY_URL = 'https://trex3-muse-relay.swayam-mengle.workers.dev'
 
 export const METHODS = {
   PING: 'ping',

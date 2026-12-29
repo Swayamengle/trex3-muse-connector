@@ -8,12 +8,13 @@ if (-not (Test-Path $csc)) {
     throw "csc.exe not found at $csc"
 }
 
+$manifest = Join-Path $scriptDir 'app.manifest'
 $sources = @(
     (Join-Path $scriptDir 'QrCode.cs'),
     (Join-Path $scriptDir 'MuseConnectorApp.cs')
 )
 
-& $csc /nologo /target:winexe /optimize+ /out:$out `
+& $csc /nologo /target:winexe /optimize+ /win32manifest:$manifest /out:$out `
     /r:System.dll `
     /r:System.Drawing.dll `
     /r:System.Windows.Forms.dll `

@@ -1,4 +1,4 @@
-import { MISSING_SETTINGS_ERROR, SETTINGS_KEYS, TIMING } from '../utils/constants.js'
+import { DEFAULT_RELAY_URL, MISSING_SETTINGS_ERROR, SETTINGS_KEYS, TIMING } from '../utils/constants.js'
 
 const URL_PATTERN = /^(https?):\/\/([^/?#@\s]+)(\/[^?#\s]*)?$/i
 
@@ -400,10 +400,48 @@ export function createRelayClient({
     return { ok: true, relayUrl: normalized.url, token }
   }
 
+  async function claimAutofillPairing(overrideRelayUrl = '') {
+    const cfg = readRelayConfig(settingsLib)
+    const candidateUrl = (typeof overrideRelayUrl === 'string' && overrideRelayUrl.trim())
+      ? overrideRelayUrl.trim()
+      : (cfg.relayUrl || DEFAULT_RELAY_URL)
+    const urlCheck = normalizeRelayUrl(candidateUrl)
+    if (!urlCheck.ok) {
+      return { ok: false, error: urlCheck.error }
+    }
+
+    const res = await doFetch({
+      url: `${urlCheck.url}/pair/autofill`,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: '{}',
+    })
+    if (res.fetchError) {
+      return { ok: false, error: res.fetchError }
+    }
+    if (res.status < 200 || res.status >= 300) {
+      return { ok: false, error: getHttpError(res.status, res.data) }
+    }
+    const relayUrl = res.data && typeof res.data.relayUrl === 'string' ? res.data.relayUrl.trim() : urlCheck.url
+    const token = res.data && typeof res.data.token === 'string' ? res.data.token.trim() : ''
+    if (!token) {
+      return { ok: false, error: 'Auto-fill response missing token' }
+    }
+    const normalized = normalizeRelayUrl(relayUrl)
+    if (!normalized.ok) {
+      return { ok: false, error: normalized.error }
+    }
+    return { ok: true, relayUrl: normalized.url, token }
+  }
+
   return {
     ping,
     askPrompt,
     sendDecision,
     claimPairing,
+    claimAutofillPairing,
   }
 }

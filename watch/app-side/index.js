@@ -37,6 +37,33 @@ AppSideService(
     async onSettingsChange({ key, newValue }) {
       // Never log setting values because relayToken is a secret.
       this.log('setting updated:', key === null ? 'all' : key)
+
+      if (key === 'pairAutofillRequest' && newValue) {
+        let overrideRelayUrl = ''
+        try {
+          const parsed = typeof newValue === 'string' ? JSON.parse(newValue) : newValue
+          overrideRelayUrl = parsed && typeof parsed.relayUrl === 'string' ? parsed.relayUrl : ''
+        } catch {
+          overrideRelayUrl = ''
+        }
+        this.settings.setItem('pairStatus', 'Fetching config...')
+        const result = await this.getClient().claimAutofillPairing(overrideRelayUrl)
+        if (result && result.ok) {
+          this.settings.setItem('relayUrl', result.relayUrl)
+          this.settings.setItem('relayToken', result.token)
+          this.settings.setItem('pairCode', '')
+          this.settings.setItem('pairAutofillRequest', '')
+          this.settings.setItem('pairStatus', 'Paired! Tap Ping on your watch.')
+        } else {
+          this.settings.setItem('pairAutofillRequest', '')
+          this.settings.setItem(
+            'pairStatus',
+            `Auto-fill failed: ${result && result.error ? result.error : 'unknown error'}`,
+          )
+        }
+        return
+      }
+
       if (key !== 'pairRequest' || !newValue) {
         return
       }

@@ -47,9 +47,14 @@ function renderPairPage(code) {
   h1{margin:0 0 6px;font-size:22px;color:#4fd1c5}
   .sub{margin:0 0 20px;color:#94a3b8;font-size:14px}
   .code{font-family:ui-monospace,Consolas,monospace;font-size:32px;letter-spacing:3px;text-align:center;background:#0f172a;border:1px solid #334155;border-radius:12px;padding:16px;margin-bottom:14px;color:#ffffff;user-select:all}
-  button{width:100%;padding:14px;border:0;border-radius:10px;background:#0f766e;color:#fff;font-size:16px;font-weight:600;cursor:pointer}
+  button{width:100%;padding:14px;border:0;border-radius:10px;background:#0f766e;color:#fff;font-size:16px;font-weight:600;cursor:pointer;margin-bottom:10px}
   button:active{background:#14b8a6}
-  ol{margin:20px 0 12px;padding-left:20px;line-height:1.6;color:#cbd5e1;font-size:14px}
+  button.secondary{background:#334155;color:#e2e8f0;font-size:14px;padding:11px;font-weight:500}
+  button:disabled{opacity:.65;cursor:default}
+  .status{min-height:20px;margin:6px 0 10px;font-size:13px;font-weight:600;color:#38bdf8;text-align:center}
+  .status.ok{color:#4ade80}
+  .status.err{color:#f87171}
+  ol{margin:16px 0 12px;padding-left:20px;line-height:1.6;color:#cbd5e1;font-size:14px}
   .note{font-size:12px;color:#94a3b8;border-top:1px solid #334155;padding-top:12px;margin-top:12px}
 </style>
 </head>
@@ -58,16 +63,49 @@ function renderPairPage(code) {
   <h1>Muse Connector</h1>
   <p class="sub">Pair your Amazfit T-Rex 3 watch with your laptop.</p>
   <div class="code" id="c">${safeCode || 'NO CODE'}</div>
-  <button id="b" type="button">Copy Pairing Link</button>
+  <button id="confirmBtn" type="button">Confirm This Phone</button>
+  <div class="status" id="st"></div>
+  <button id="copyBtn" class="secondary" type="button">Copy Pairing Link (fallback)</button>
   <ol>
-    <li>Open the <strong>Zepp</strong> app on your phone &rarr; <strong>Muse Connector &rarr; Settings</strong>.</li>
-    <li>Paste into <strong>Pairing Code</strong> and tap <strong>Pair</strong>.</li>
-    <li>Tap <strong>Ping</strong> on your watch to verify.</li>
+    <li>Tap <strong>Confirm This Phone</strong> above.</li>
+    <li>On your laptop, tap <strong>Send config</strong> in Muse Connector.</li>
+    <li>Open <strong>Zepp &rarr; Muse Connector &rarr; Settings</strong> and tap <strong>Auto-fill</strong>.</li>
   </ol>
-  <p class="note">One-time code (expires in 5 minutes). Mobile browsers cannot write directly into Zepp app settings, so one quick paste is needed.</p>
+  <p class="note">One-time pairing (expires in 5 minutes). Your laptop must confirm before config is released.</p>
 </div>
 <script>
-document.getElementById('b').onclick = async function(){
+const code = ${JSON.stringify(safeCode)};
+const confirmBtn = document.getElementById('confirmBtn');
+const copyBtn = document.getElementById('copyBtn');
+const st = document.getElementById('st');
+confirmBtn.onclick = async function(){
+  if (!code) { st.className = 'status err'; st.textContent = 'Missing pairing code.'; return; }
+  confirmBtn.disabled = true;
+  st.className = 'status';
+  st.textContent = 'Confirming...';
+  try {
+    const r = await fetch('/pair/confirm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code })
+    });
+    const d = await r.json().catch(() => ({}));
+    if (r.ok && d.ok) {
+      st.className = 'status ok';
+      st.textContent = 'Confirmed! Tap Send config on your laptop, then Auto-fill in Zepp.';
+      confirmBtn.textContent = 'Phone Confirmed';
+    } else {
+      st.className = 'status err';
+      st.textContent = d.error || ('Failed (HTTP ' + r.status + ')');
+      confirmBtn.disabled = false;
+    }
+  } catch (e) {
+    st.className = 'status err';
+    st.textContent = 'Network error. Try again.';
+    confirmBtn.disabled = false;
+  }
+};
+copyBtn.onclick = async function(){
   const txt = location.href;
   try { await navigator.clipboard.writeText(txt); this.textContent = 'Copied!'; }
   catch { this.textContent = 'Long-press code above to copy'; }
@@ -266,6 +304,10 @@ export class RelayStore {
         token: this.env.RELAY_TOKEN,
         expiresAt,
         used: false,
+        phoneConfirmed: false,
+        exeApproved: false,
+        createdAt: Date.now(),
+        approvedAt: 0,
       });
       await this.persist();
       return jsonResponse({
@@ -273,6 +315,100 @@ export class RelayStore {
         expiresAt,
         pairUrl: `${relayUrl}/pair?code=${encodeURIComponent(code)}`,
       }, 201);
+    }
+
+    if (method === 'POST' && pathname === '/pair/confirm') {
+      if (!this.checkRateLimit('pair_confirm', PAIR_CLAIM_LIMIT)) {
+        return jsonResponse({ error: 'Too many pairing confirmations. Try again shortly.' }, 429);
+      }
+      const parsed = await readJsonBody(request);
+      if (parsed.error) return parsed.error;
+      const key = normalizePairCode(parsed.data.code);
+      if (!key) {
+        return jsonResponse({ error: 'Field "code" is required' }, 400);
+      }
+      const entry = this.pairCodes.get(key);
+      if (!entry) {
+        return jsonResponse({ error: 'Pairing code not found or expired' }, 404);
+      }
+      if (Date.now() >= entry.expiresAt) {
+        this.pairCodes.delete(key);
+        await this.persist();
+        return jsonResponse({ error: 'Pairing code expired' }, 410);
+      }
+      if (entry.used) {
+        return jsonResponse({ error: 'Pairing code already used' }, 410);
+      }
+      entry.phoneConfirmed = true;
+      await this.persist();
+      return jsonResponse({ ok: true, code: entry.code, phoneConfirmed: true }, 200);
+    }
+
+    if (method === 'GET' && pathname === '/pair/status') {
+      const key = normalizePairCode(url.searchParams.get('code') || '');
+      if (!key) {
+        return jsonResponse({ error: 'Query parameter "code" is required' }, 400);
+      }
+      const entry = this.pairCodes.get(key);
+      if (!entry) {
+        return jsonResponse({ error: 'Pairing code not found or expired' }, 404);
+      }
+      return jsonResponse({
+        code: entry.code,
+        expiresAt: entry.expiresAt,
+        phoneConfirmed: Boolean(entry.phoneConfirmed),
+        exeApproved: Boolean(entry.exeApproved),
+        used: Boolean(entry.used),
+      }, 200);
+    }
+
+    if (method === 'POST' && pathname === '/pair/approve') {
+      const parsed = await readJsonBody(request);
+      if (parsed.error) return parsed.error;
+      const key = normalizePairCode(parsed.data.code);
+      if (!key) {
+        return jsonResponse({ error: 'Field "code" is required' }, 400);
+      }
+      const entry = this.pairCodes.get(key);
+      if (!entry) {
+        return jsonResponse({ error: 'Pairing code not found or expired' }, 404);
+      }
+      if (Date.now() >= entry.expiresAt) {
+        this.pairCodes.delete(key);
+        await this.persist();
+        return jsonResponse({ error: 'Pairing code expired' }, 410);
+      }
+      if (entry.used) {
+        return jsonResponse({ error: 'Pairing code already used' }, 410);
+      }
+      if (!entry.phoneConfirmed) {
+        return jsonResponse({ error: 'Phone has not confirmed yet' }, 409);
+      }
+      entry.exeApproved = true;
+      entry.approvedAt = Date.now();
+      await this.persist();
+      return jsonResponse({ ok: true, code: entry.code, exeApproved: true }, 200);
+    }
+
+    if (method === 'POST' && pathname === '/pair/autofill') {
+      if (!this.checkRateLimit('pair_autofill', PAIR_CLAIM_LIMIT)) {
+        return jsonResponse({ error: 'Too many auto-fill attempts. Try again shortly.' }, 429);
+      }
+      const now = Date.now();
+      let candidate = null;
+      for (const entry of this.pairCodes.values()) {
+        if (now >= entry.expiresAt) continue;
+        if (entry.used || !entry.phoneConfirmed || !entry.exeApproved) continue;
+        if (!candidate || (entry.approvedAt || 0) >= (candidate.approvedAt || 0)) {
+          candidate = entry;
+        }
+      }
+      if (!candidate) {
+        return jsonResponse({ error: 'No approved pairing waiting. Confirm on phone and tap Send config on laptop.' }, 404);
+      }
+      candidate.used = true;
+      await this.persist();
+      return jsonResponse({ relayUrl: candidate.relayUrl, token: candidate.token, code: candidate.code }, 200);
     }
 
     if (method === 'POST' && pathname === '/pair/claim') {
@@ -484,7 +620,10 @@ export default {
       });
     }
 
-    if (request.method === 'POST' && url.pathname === '/pair/claim') {
+    if (
+      request.method === 'POST' &&
+      (url.pathname === '/pair/claim' || url.pathname === '/pair/confirm' || url.pathname === '/pair/autofill')
+    ) {
       const id = env.RELAY_STORE.idFromName('default');
       const stub = env.RELAY_STORE.get(id);
       return stub.fetch(request);

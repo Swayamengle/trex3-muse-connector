@@ -270,6 +270,73 @@ async function run() {
     });
     assert.equal(dupClaimRes.status, 410);
 
+    // 13. Auto-fill pairing flow: create -> approve before confirm (409) -> confirm -> approve -> autofill -> dup (404)
+    const afCreateRes = await fetch(`${baseUrl}/pair/create`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(afCreateRes.status, 201);
+    const afPair = await afCreateRes.json();
+
+    // Auto-fill before confirmation/approval must return 404.
+    const afEarlyRes = await fetch(`${baseUrl}/pair/autofill`, { method: 'POST' });
+    assert.equal(afEarlyRes.status, 404);
+
+    // Exe cannot approve before phone confirms.
+    const afApproveEarly = await fetch(`${baseUrl}/pair/approve`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ code: afPair.code }),
+    });
+    assert.equal(afApproveEarly.status, 409);
+
+    // Phone confirms via /pair/confirm.
+    const afConfirmRes = await fetch(`${baseUrl}/pair/confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: afPair.code }),
+    });
+    assert.equal(afConfirmRes.status, 200);
+    assert.equal((await afConfirmRes.json()).phoneConfirmed, true);
+
+    // Exe checks /pair/status.
+    const afStatus1 = await fetch(`${baseUrl}/pair/status?code=${encodeURIComponent(afPair.code)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(afStatus1.status, 200);
+    const afSt1 = await afStatus1.json();
+    assert.equal(afSt1.phoneConfirmed, true);
+    assert.equal(afSt1.exeApproved, false);
+    assert.equal(afSt1.used, false);
+
+    // Exe approves ("Send config").
+    const afApproveRes = await fetch(`${baseUrl}/pair/approve`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ code: afPair.code }),
+    });
+    assert.equal(afApproveRes.status, 200);
+    assert.equal((await afApproveRes.json()).exeApproved, true);
+
+    // Zepp settings Auto-fill fetches once.
+    const afFillRes = await fetch(`${baseUrl}/pair/autofill`, { method: 'POST' });
+    assert.equal(afFillRes.status, 200);
+    const afFilled = await afFillRes.json();
+    assert.equal(afFilled.relayUrl, baseUrl);
+    assert.equal(afFilled.token, token);
+    assert.equal(afFilled.code, afPair.code);
+
+    // Second auto-fill must fail (one-time).
+    const afDupRes = await fetch(`${baseUrl}/pair/autofill`, { method: 'POST' });
+    assert.equal(afDupRes.status, 404);
+
+    // Exe status reflects used=true.
+    const afStatus2 = await fetch(`${baseUrl}/pair/status?code=${encodeURIComponent(afPair.code)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(afStatus2.status, 200);
+    assert.equal((await afStatus2.json()).used, true);
+
     console.log('relay test passed');
   } finally {
     await new Promise((resolve) => server.close(resolve));
