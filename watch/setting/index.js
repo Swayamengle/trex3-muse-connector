@@ -1,5 +1,35 @@
 import { SETTINGS_KEYS } from '../utils/constants.js'
 
+function maskToken(token) {
+  const clean = typeof token === 'string' ? token.trim() : ''
+  if (!clean) return 'Not set'
+  if (clean.length <= 4) return '••••'
+  return `••••${clean.slice(-4)}`
+}
+
+function rowText(text, style = {}) {
+  return View(
+    {
+      style: {
+        marginBottom: '4px',
+      },
+    },
+    [
+      Text(
+        {
+          style: {
+            fontSize: '12px',
+            color: '#475569',
+            lineHeight: '18px',
+            ...style,
+          },
+        },
+        text,
+      ),
+    ],
+  )
+}
+
 AppSettingsPage({
   build(props) {
     const relayUrl = props.settingsStorage.getItem(SETTINGS_KEYS.RELAY_URL) || ''
@@ -10,152 +40,86 @@ AppSettingsPage({
     const hasToken = relayToken.trim().length > 0
     const configured = hasUrl && hasToken
 
-    const children = [
-      View(
-        {
-          style: {
-            padding: '14px 16px 10px',
-          },
-        },
-        [
-          Text(
-            {
-              style: {
-                fontSize: '20px',
-                fontWeight: 'bold',
-                color: '#0f172a',
-                marginBottom: '4px',
-              },
-            },
-            'Muse Connector',
-          ),
-          Text(
-            {
-              style: {
-                fontSize: '13px',
-                color: '#64748b',
-              },
-            },
-            'Voice bridge from Amazfit T-Rex 3 to Muse',
-          ),
-        ],
-      ),
-
-      View(
-        {
-          style: {
-            padding: '10px 14px',
-            margin: '0 16px 12px',
-            borderRadius: '10px',
-            backgroundColor: configured ? '#e6f4f1' : '#fef2f2',
-          },
-        },
-        [
-          Text(
-            {
-              style: {
-                fontSize: '13px',
-                fontWeight: 'bold',
-                color: configured ? '#0f766e' : '#b91c1c',
-              },
-            },
-            configured ? 'Configured' : 'Not configured',
-          ),
-        ],
-      ),
-
-      View(
-        {
-          style: {
-            padding: '6px 16px 4px',
-          },
-        },
-        [
-          Text(
-            {
-              style: {
-                fontSize: '14px',
-                fontWeight: 'bold',
-                color: '#0f172a',
-                marginBottom: '6px',
-              },
-            },
-            'Quick Pair (scan with phone Camera app)',
-          ),
-          Text(
-            {
-              style: {
-                fontSize: '12px',
-                color: '#475569',
-                lineHeight: '18px',
-              },
-            },
-            'Zepp OS settings cannot open the camera directly:\n1. Open your phone Camera app and scan the QR shown in MuseConnector.exe.\n2. Tap the link that opens, then tap Copy Pairing Link.\n3. Paste it below and tap Pair.',
-          ),
-        ],
-      ),
-
-      TextInput({
-        label: 'Pairing Link or Code',
-        placeholder: 'Paste link from QR or XXXX-XXXX',
-        value: pairCode,
-        settingsKey: SETTINGS_KEYS.PAIR_CODE,
-        subStyle: {
-          color: '#64748b',
-          fontSize: '12px',
-        },
-        onChange: (value) => {
-          props.settingsStorage.setItem(
-            SETTINGS_KEYS.PAIR_CODE,
-            typeof value === 'string' ? value.trim() : '',
-          )
-        },
+    const pairCardChildren = [
+      rowText('Quick Pair (recommended)', {
+        fontSize: '14px',
+        fontWeight: 'bold',
+        color: '#0f172a',
+        marginBottom: '6px',
       }),
+      rowText('1. Open MuseConnector.exe → Pair Phone (QR)'),
+      rowText('2. Scan with phone Camera app & tap Copy Link'),
+      rowText('3. Paste the link below and tap Pair', { marginBottom: '10px' }),
 
       View(
         {
           style: {
-            padding: '4px 16px 10px',
+            backgroundColor: '#ffffff',
+            borderRadius: '8px',
+            border: '1px solid #cbd5e1',
+            padding: '2px 8px',
+            marginBottom: '10px',
           },
         },
         [
-          Button({
-            label: 'Pair',
-            style: {
-              fontSize: '15px',
+          TextInput({
+            label: 'Pairing Link or Code',
+            placeholder: 'Paste link from QR or XXXX-XXXX',
+            value: pairCode,
+            settingsKey: SETTINGS_KEYS.PAIR_CODE,
+            labelStyle: {
+              fontSize: '12px',
+              color: '#334155',
               fontWeight: 'bold',
-              borderRadius: '10px',
-              backgroundColor: '#0f766e',
-              color: '#ffffff',
             },
-            onClick: () => {
-              const raw = props.settingsStorage.getItem(SETTINGS_KEYS.PAIR_CODE) || ''
-              if (!raw.trim()) {
-                props.settingsStorage.setItem(SETTINGS_KEYS.PAIR_STATUS, 'Paste pairing link or code first.')
-                return
-              }
+            subStyle: {
+              color: '#0f172a',
+              fontSize: '13px',
+            },
+            onChange: (value) => {
               props.settingsStorage.setItem(
-                SETTINGS_KEYS.PAIR_STATUS,
-                'Pairing...',
-              )
-              props.settingsStorage.setItem(
-                SETTINGS_KEYS.PAIR_REQUEST,
-                JSON.stringify({ input: raw.trim(), ts: Date.now() }),
+                SETTINGS_KEYS.PAIR_CODE,
+                typeof value === 'string' ? value.trim() : '',
               )
             },
           }),
         ],
       ),
+
+      Button({
+        label: 'Pair',
+        style: {
+          width: '100%',
+          height: '42px',
+          fontSize: '15px',
+          fontWeight: 'bold',
+          borderRadius: '10px',
+          backgroundColor: '#0f766e',
+          color: '#ffffff',
+        },
+        onClick: () => {
+          const raw = props.settingsStorage.getItem(SETTINGS_KEYS.PAIR_CODE) || ''
+          if (!raw.trim()) {
+            props.settingsStorage.setItem(SETTINGS_KEYS.PAIR_STATUS, 'Paste pairing link or code first.')
+            return
+          }
+          props.settingsStorage.setItem(SETTINGS_KEYS.PAIR_STATUS, 'Pairing...')
+          props.settingsStorage.setItem(
+            SETTINGS_KEYS.PAIR_REQUEST,
+            JSON.stringify({ input: raw.trim(), ts: Date.now() }),
+          )
+        },
+      }),
     ]
 
     if (pairStatus) {
       const isOk = pairStatus.startsWith('Paired!')
       const isErr = pairStatus.startsWith('Pair failed') || pairStatus.startsWith('Paste ')
-      children.push(
+      pairCardChildren.push(
         View(
           {
             style: {
-              padding: '0 16px 12px',
+              marginTop: '8px',
             },
           },
           [
@@ -174,112 +138,232 @@ AppSettingsPage({
       )
     }
 
-    children.push(
-      View(
-        {
-          style: {
-            padding: '8px 16px 2px',
-            borderTop: '1px solid #e2e8f0',
-          },
-        },
-        [
-          Text(
-            {
-              style: {
-                fontSize: '14px',
-                fontWeight: 'bold',
-                color: '#0f172a',
-              },
-            },
-            'Manual setup (fallback)',
-          ),
-        ],
-      ),
-
-      TextInput({
-        label: 'Relay URL',
-        placeholder: 'https://your-relay.example.com',
-        value: relayUrl,
-        settingsKey: SETTINGS_KEYS.RELAY_URL,
-        subStyle: {
-          color: '#64748b',
-          fontSize: '12px',
-        },
-        onChange: (value) => {
-          props.settingsStorage.setItem(
-            SETTINGS_KEYS.RELAY_URL,
-            typeof value === 'string' ? value.trim() : '',
-          )
-        },
+    const manualChildren = [
+      rowText('Manual setup (fallback)', {
+        fontSize: '13px',
+        fontWeight: 'bold',
+        color: '#475569',
+        marginBottom: '8px',
       }),
 
       View(
         {
           style: {
-            padding: '0 16px 12px',
+            backgroundColor: '#ffffff',
+            borderRadius: '8px',
+            border: '1px solid #e2e8f0',
+            padding: '2px 8px',
+            marginBottom: '8px',
           },
         },
         [
-          Text(
-            {
-              style: {
-                fontSize: '12px',
-                color: '#64748b',
-              },
+          TextInput({
+            label: 'Relay URL',
+            placeholder: 'https://your-relay.example.com',
+            value: relayUrl,
+            settingsKey: SETTINGS_KEYS.RELAY_URL,
+            labelStyle: {
+              fontSize: '12px',
+              color: '#475569',
+              fontWeight: 'bold',
             },
-            'Cloud relay address (https://...).',
-          ),
+            subStyle: {
+              color: '#0f172a',
+              fontSize: '13px',
+            },
+            onChange: (value) => {
+              props.settingsStorage.setItem(
+                SETTINGS_KEYS.RELAY_URL,
+                typeof value === 'string' ? value.trim() : '',
+              )
+            },
+          }),
         ],
       ),
-
-      TextInput({
-        label: 'Relay Token',
-        placeholder: 'Paste RELAY_TOKEN',
-        value: relayToken,
-        settingsKey: SETTINGS_KEYS.RELAY_TOKEN,
-        subStyle: {
-          color: '#64748b',
-          fontSize: '12px',
-        },
-        onChange: (value) => {
-          props.settingsStorage.setItem(
-            SETTINGS_KEYS.RELAY_TOKEN,
-            typeof value === 'string' ? value.trim() : '',
-          )
-        },
-      }),
 
       View(
         {
           style: {
-            padding: '0 16px 14px',
+            backgroundColor: '#ffffff',
+            borderRadius: '8px',
+            border: '1px solid #e2e8f0',
+            padding: '2px 8px',
+            marginBottom: '4px',
           },
         },
         [
-          Text(
-            {
-              style: {
-                fontSize: '12px',
-                color: '#64748b',
-                marginBottom: '10px',
-              },
+          TextInput({
+            label: hasToken ? `Relay Token (${maskToken(relayToken)})` : 'Relay Token',
+            placeholder: hasToken ? 'Saved — enter new token to replace' : 'Paste RELAY_TOKEN',
+            value: '',
+            labelStyle: {
+              fontSize: '12px',
+              color: '#475569',
+              fontWeight: 'bold',
             },
-            'Secret bearer token — stays on your phone.',
-          ),
-          Text(
-            {
-              style: {
-                fontSize: '12px',
-                color: '#475569',
-                lineHeight: '18px',
-              },
+            subStyle: {
+              color: '#0f172a',
+              fontSize: '13px',
             },
-            'Your phone can stay locked while bridging. Keep Bluetooth connected between your watch and phone. Zepp OS requires this small settings step because mobile browsers cannot write directly into Zepp storage.',
-          ),
+            onChange: (value) => {
+              const trimmed = typeof value === 'string' ? value.trim() : ''
+              if (trimmed.length > 0) {
+                props.settingsStorage.setItem(SETTINGS_KEYS.RELAY_TOKEN, trimmed)
+              }
+            },
+          }),
         ],
       ),
+
+      rowText('Secret bearer token — stays encrypted on your phone.', {
+        fontSize: '11px',
+        color: '#64748b',
+        marginBottom: hasToken ? '8px' : '0px',
+      }),
+    ]
+
+    if (hasToken) {
+      manualChildren.push(
+        Button({
+          label: 'Clear Saved Token',
+          style: {
+            width: '100%',
+            height: '34px',
+            fontSize: '12px',
+            borderRadius: '8px',
+            backgroundColor: '#fee2e2',
+            color: '#991b1b',
+          },
+          onClick: () => {
+            props.settingsStorage.removeItem(SETTINGS_KEYS.RELAY_TOKEN)
+          },
+        }),
+      )
+    }
+
+    return Section(
+      {},
+      [
+        // Header block (separate Views so title and subtitle never collide)
+        View(
+          {
+            style: {
+              display: 'flex',
+              flexDirection: 'column',
+              padding: '16px 16px 10px',
+            },
+          },
+          [
+            View(
+              { style: { marginBottom: '4px' } },
+              [
+                Text(
+                  {
+                    style: {
+                      fontSize: '21px',
+                      fontWeight: 'bold',
+                      color: '#0f172a',
+                    },
+                  },
+                  'Muse Connector',
+                ),
+              ],
+            ),
+            View(
+              {},
+              [
+                Text(
+                  {
+                    style: {
+                      fontSize: '13px',
+                      color: '#64748b',
+                    },
+                  },
+                  'Amazfit T-Rex 3 voice bridge to Muse',
+                ),
+              ],
+            ),
+          ],
+        ),
+
+        // Status pill
+        View(
+          {
+            style: {
+              padding: '8px 14px',
+              margin: '0 16px 12px',
+              borderRadius: '999px',
+              backgroundColor: configured ? '#e6f4f1' : '#fef2f2',
+            },
+          },
+          [
+            Text(
+              {
+                style: {
+                  fontSize: '13px',
+                  fontWeight: 'bold',
+                  color: configured ? '#0f766e' : '#b91c1c',
+                },
+              },
+              configured
+                ? `Configured  •  Token ${maskToken(relayToken)}`
+                : 'Not configured',
+            ),
+          ],
+        ),
+
+        // Primary Quick Pair card
+        View(
+          {
+            style: {
+              margin: '0 16px 12px',
+              padding: '12px 14px',
+              borderRadius: '12px',
+              backgroundColor: '#f8fafc',
+              border: '1px solid #cbd5e1',
+            },
+          },
+          pairCardChildren,
+        ),
+
+        // Secondary Manual Setup card
+        View(
+          {
+            style: {
+              margin: '0 16px 12px',
+              padding: '12px 14px',
+              borderRadius: '12px',
+              backgroundColor: '#f1f5f9',
+              border: '1px solid #e2e8f0',
+            },
+          },
+          manualChildren,
+        ),
+
+        // Footer notes
+        View(
+          {
+            style: {
+              padding: '0 16px 16px',
+            },
+          },
+          [
+            rowText('Phone can stay locked while bridging.', {
+              fontSize: '11px',
+              color: '#64748b',
+            }),
+            rowText('Keep Bluetooth connected between watch and phone.', {
+              fontSize: '11px',
+              color: '#64748b',
+            }),
+            rowText('Zepp OS settings cannot open the camera directly, so scan in your phone Camera app.', {
+              fontSize: '11px',
+              color: '#94a3b8',
+              marginBottom: '0px',
+            }),
+          ],
+        ),
+      ],
     )
-
-    return Section({}, children)
   },
 })
